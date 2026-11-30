@@ -32,7 +32,7 @@ class RequestIdMiddleware
     /**
      * Handle an incoming request.
      *
-     * @return mixed
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -85,6 +85,8 @@ class RequestIdMiddleware
      */
     public static function getRequestId(Request $request): ?string
     {
-        return $request->attributes->get('request_id');
+        $requestId = $request->attributes->get('request_id');
+
+        return is_string($requestId) ? $requestId : null;
     }
 }

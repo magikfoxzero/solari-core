@@ -3,9 +3,10 @@
 namespace NewSolari\Core\Security;
 
 use Closure;
-use Illuminate\Cache\RateLimiter;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Log;
+use NewSolari\Core\Support\UserRateLimit;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -18,6 +19,11 @@ use Symfony\Component\HttpFoundation\Response;
  * - Email enumeration via timing attacks
  *
  * Default: 3 attempts per minute per IP
+ *
+ * A request is counted first, atomically, in its window's bucket, and refused when that count is
+ * over the limit (UserRateLimit::count). It used to check, then count (tooManyAttempts(), then
+ * RateLimiter::hit()): requests in parallel all passed the check before any was counted, and hit()
+ * could leave its counter without a TTL (verification/smt m6). Windows follow the clock.
  */
 class EmailRateLimitMiddleware
 {
@@ -31,24 +37,29 @@ class EmailRateLimitMiddleware
      */
     protected int $decayMinutes = 1;
 
-    public function __construct(protected RateLimiter $limiter)
+    public function __construct()
     {
-        // Use config() for proper caching and consistency with other middleware
-        $maxAttempts = (int) config('ratelimits.email.max_attempts', 3);
-        $decayMinutes = (int) config('ratelimits.email.decay_minutes', 1);
+        // config/ratelimits.php casts both (the core package's merged defaults where an app's own
+        // file has no 'email' block): another type is a misconfiguration, reported, not made 0
+        $maxAttempts = Config::integer('ratelimits.email.max_attempts', 3);
+        $decayMinutes = Config::integer('ratelimits.email.decay_minutes', 1);
 
         // Ensure values are within reasonable bounds
         $this->maxAttempts = max(1, min($maxAttempts, 100));
         $this->decayMinutes = max(1, min($decayMinutes, 60));
     }
 
+    /**
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
+     */
     public function handle(Request $request, Closure $next): Response
     {
         $key = $this->resolveRequestSignature($request);
 
-        if ($this->limiter->tooManyAttempts($key, $this->maxAttempts)) {
-            $retryAfter = $this->limiter->availableIn($key);
+        // counted first (this request included), then compared: see the class comment
+        [$hits, $retryAfter] = UserRateLimit::count($key, $this->decayMinutes * 60);
 
+        if ($hits > $this->maxAttempts) {
             Log::warning('Email endpoint rate limit exceeded', [
                 'ip' => $request->ip(),
                 'path' => $request->path(),
@@ -71,11 +82,9 @@ class EmailRateLimitMiddleware
             return $response;
         }
 
-        $this->limiter->hit($key, $this->decayMinutes * 60);
-
         $response = $next($request);
 
-        $remaining = max(0, $this->maxAttempts - $this->limiter->attempts($key));
+        $remaining = max(0, $this->maxAttempts - $hits);
         $response->headers->add([
             'X-RateLimit-Limit' => $this->maxAttempts,
             'X-RateLimit-Remaining' => $remaining,

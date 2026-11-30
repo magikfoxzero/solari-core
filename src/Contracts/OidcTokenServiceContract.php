@@ -10,15 +10,24 @@ namespace NewSolari\Core\Contracts;
  */
 interface OidcTokenServiceContract
 {
+    /**
+     * @param  array<string, mixed>  $claims
+     */
     public function issueAccessToken(array $claims): string;
 
     public function validateToken(string $token): ?object;
 
     public function getPublicKeyPem(): string;
 
+    /**
+     * @param  array<string, mixed>  $payload
+     */
     public function encodeToken(array $payload): string;
 
     public function decodeTokenWithLeeway(string $token, int $leeway = 0): ?object;
 
+    /**
+     * @return array{keys: list<array<string, string>>}
+     */
     public function getJwks(): array;
 }

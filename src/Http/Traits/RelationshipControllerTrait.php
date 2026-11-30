@@ -4,14 +4,211 @@ namespace NewSolari\Core\Http\Traits;
 
 use NewSolari\Folders\Models\Folder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Validator;
+use NewSolari\Core\Contracts\IdentityUserContract;
 use NewSolari\Core\Entity\Models\EntityRelationship;
+use NewSolari\Core\Security\RecordAccess;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\DataOrigin;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Auth\AuthenticationException;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Validation\ValidationException;
 
+/**
+ * Relationship endpoints for any entity type (notes, people, places, events, entities, tasks,
+ * files, folders, blocknotes, …). Record-level access, not just the partition:
+ *
+ *  - listing (and by-type) needs read access to the entity itself;
+ *  - each relationship's other end is included only when the caller may read it. Otherwise the
+ *    relationship stays in the list with that end null: the relationship row's own type + id,
+ *    no attributes of the linked record (see redactUnreadableRelationshipEnds());
+ *  - creating, updating, deleting and syncing change the entity: they need update access to it
+ *    (owner, partition admin, system user, live write share), and read access to every target
+ *    (update: to the other end, which the response returns). create_inverse asks to write onto
+ *    the target as well, so it needs update access to the target too;
+ *  - adding to a folder (any morph alias of Folder) needs write access to that folder.
+ *
+ * "Access" is RecordAccess: the rules of MiniAppBase::checkDataAccess, plus the model's own rule
+ * where it has one (ConstrainsRecordAccess). One plugin used here overrides checkDataAccess —
+ * BlockNotePlugin: an old version is its owner's and admins' only — and that rule lives on the
+ * BlockNote model, so it holds for both ends of every relationship, whichever controller lists
+ * it. A controller whose plugin has rules of its own that are not on the model overrides
+ * canReadRelationshipRecord() / canUpdateRelationshipRecord().
+ *
+ * Before 2026-11-29 only the partition was checked: a read-only user who got 403 on a private
+ * note read it, and every note it linked to, through GET /api/notes/{id}/relationships; and a
+ * member could link her own note to someone else's private note and read that through her own
+ * note's relationships. Until the review of the same day writes needed only read access (a
+ * reader of a public note attached to it, deleted and sync-detached the owner's links), the
+ * generic read rule returned an old public blocknote version in full, and target_type 'folder'
+ * skipped the folder write check that 'folders' got.
+ */
 trait RelationshipControllerTrait
 {
+    /**
+     * Can the caller read this record? RecordAccess::canRead: the rules of checkDataAccess($record,
+     * $user, 'read') — system user, partition admin, owner, public, live share — and the model's
+     * own (ConstrainsRecordAccess, e.g. an old blocknote version).
+     *
+     * @param  mixed  $record
+     * @param  IdentityUserContract  $user
+     */
+    protected function canReadRelationshipRecord($record, $user): bool
+    {
+        if (! $record instanceof \Illuminate\Database\Eloquent\Model) {
+            return false;
+        }
+
+        return RecordAccess::canRead($record, $user);
+    }
+
+    /**
+     * Can the caller change this record (and so its relationships)? RecordAccess::canUpdate: the
+     * rules of checkDataAccess($record, $user, 'update') — system user, partition admin, owner,
+     * live write share — and the model's own.
+     *
+     * @param  mixed  $record
+     * @param  IdentityUserContract  $user
+     */
+    protected function canUpdateRelationshipRecord($record, $user): bool
+    {
+        if (! $record instanceof \Illuminate\Database\Eloquent\Model) {
+            return false;
+        }
+
+        return RecordAccess::canUpdate($record, $user);
+    }
+
+    /**
+     * Writing an entity's relationships needs read and update access to it. Returns the error
+     * response, or null when the caller may.
+     *
+     * @param  mixed  $entity
+     * @param  IdentityUserContract  $user
+     */
+    protected function relationshipWriteDenied($entity, $user): ?JsonResponse
+    {
+        if (! $this->canReadRelationshipRecord($entity, $user)) {
+            return $this->relationshipEntityUnreadableResponse();
+        }
+        if (! $this->canUpdateRelationshipRecord($entity, $user)) {
+            return response()->json([
+                'value' => false,
+                'result' => 'Permission denied: cannot modify this record',
+                'code' => 403,
+            ], 403);
+        }
+
+        return null;
+    }
+
+    /**
+     * Is this target_type a folder? Any morph alias of the Folder class ('folder', 'folders'),
+     * not a string compare: only 'folders' got the folder write check, so 'folder' let anyone add
+     * items to a folder they could merely read.
+     */
+    protected function isFolderTargetType(?string $targetType): bool
+    {
+        $class = $targetType === null || $targetType === '' ? null : Relation::getMorphedModel($targetType);
+
+        return $class !== null && is_a($class, Folder::class, true);
+    }
+
+    /**
+     * Null out each relationship end the caller may not read (the entity's own end was checked
+     * already). The relationship row keeps its source/target type and id, so the caller sees
+     * that a link exists and can remove it from their record, but nothing of a record they may
+     * not read — the same "restricted" treatment investigations give a node the viewer cannot
+     * access (MetaAppBase::getVisibleNodesForUser), and what the SPA already renders for an end
+     * it has no data for ("note #1a2b3c4d").
+     *
+     * @param  \Illuminate\Support\Collection<int, EntityRelationship>  $relationships
+     * @param  \Illuminate\Database\Eloquent\Model  $entity
+     * @param  IdentityUserContract  $user
+     * @return \Illuminate\Support\Collection<int, EntityRelationship>
+     */
+    protected function redactUnreadableRelationshipEnds($relationships, $entity, $user): \Illuminate\Support\Collection
+    {
+        return $relationships->map(function ($rel) use ($entity, $user) {
+            foreach (['source', 'target'] as $end) {
+                if (! $rel->relationLoaded($end)) {
+                    continue;
+                }
+                $record = $rel->getRelation($end);
+                if ($record === null || ($record instanceof \Illuminate\Database\Eloquent\Model && $record->is($entity))) {
+                    continue;
+                }
+                if (! $this->canReadRelationshipRecord($record, $user)) {
+                    $rel->setRelation($end, null);
+                }
+            }
+
+            return $rel;
+        });
+    }
+
+    protected function relationshipEntityUnreadableResponse(): JsonResponse
+    {
+        return response()->json([
+            'value' => false,
+            'result' => 'Permission denied: cannot view this record',
+            'code' => 403,
+        ], 403);
+    }
+
+    /**
+     * Relationship targets must be an entity type this app can load (its morph map) and must
+     * exist, not deleted, in the source entity's partition, and the caller must be able to read
+     * each of them (an unreadable target is "not found", like a missing one). Returns an error
+     * response, or null when every id is valid. Without this any target_type string was stored
+     * (loading it then threw `Class "x" not found`, so every later listing for the record was a
+     * 500) and any target_id was accepted, including another tenant's record and another user's
+     * private one.
+     *
+     * @param  list<string>  $targetIds  validated ids (the actions' 'string|max:36' rules)
+     * @param  \Illuminate\Database\Eloquent\Model  $entity
+     * @param  IdentityUserContract  $user
+     */
+    protected function validateRelationshipTargets(string $targetType, array $targetIds, $entity, $user): ?JsonResponse
+    {
+        $targetClass = Relation::getMorphedModel($targetType);
+        if (! $targetClass || ! class_exists($targetClass)) {
+            return response()->json([
+                'value' => false,
+                'result' => 'Validation failed: unknown target_type',
+                'code' => 422,
+            ], 422);
+        }
+
+        $target = new $targetClass;
+        $columns = $target->getConnection()->getSchemaBuilder()->getColumnListing($target->getTable());
+        $ids = array_values(array_unique($targetIds));
+        $query = $targetClass::withoutGlobalScopes()->whereIn($target->getKeyName(), $ids);
+        if (! $user->isSystemUser() && in_array('partition_id', $columns, true)) {
+            $query->where('partition_id', $entity->getAttribute('partition_id'));
+        }
+        if (in_array('deleted', $columns, true)) {
+            $query->where('deleted', false);
+        }
+        $targets = $query->get();
+        if ($targets->count() !== count($ids)
+            || $targets->contains(fn ($target) => ! $this->canReadRelationshipRecord($target, $user))) {
+            return response()->json([
+                'value' => false,
+                'result' => 'Target not found',
+                'code' => 404,
+            ], 404);
+        }
+
+        return null;
+    }
+
     /**
      * List all relationships for an entity.
      *
@@ -54,9 +251,9 @@ trait RelationshipControllerTrait
             // Security: Check folder read access when listing relationships FOR a folder
             // Private folders can only have their relationships viewed by owner/admins
             if ($entity instanceof Folder) {
-                $canReadFolder = $authenticatedUser->is_system_user
+                $canReadFolder = $authenticatedUser->isSystemUser()
                     || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                    || $entity->created_by === $authenticatedUser->getKey()
+                    || $entity->created_by === $authenticatedUser->getRecordId()
                     || $entity->is_public;
 
                 if (! $canReadFolder) {
@@ -68,32 +265,34 @@ trait RelationshipControllerTrait
                 }
             }
 
-            // Entity-level view permission is already checked by canAccessEntityPartition above.
-            // The RelationshipPermissions::canViewRelationship method requires a specific
-            // relationship record, so it's checked per-relationship below, not at entity level.
+            // canAccessEntityPartition checks only the partition: the record itself must be one
+            // the caller may read (it was not checked, so a private note's relationships — and
+            // the linked records in full — were readable by anyone in the partition).
+            if (! $this->canReadRelationshipRecord($entity, $authenticatedUser)) {
+                return $this->relationshipEntityUnreadableResponse();
+            }
 
-            // Get query parameters with bounds validation
-            $perPage = min($request->input('per_page', 50), config('relationships.api.max_per_page', 200));
-            $perPage = max($perPage, 1); // Ensure minimum of 1 to prevent off-by-one errors
-            $relationshipType = $request->input('relationship_type');
+            // (A per_page was computed here from the request and relationships.api.max_per_page
+            // and used by nothing: the list is not paginated.) ?relationship_type[]=x was a
+            // where() on an array: validated, a 422.
+            $request->validate(['relationship_type' => 'nullable|string|max:64']);
+            $relationshipType = $request->filled('relationship_type') ? $request->string('relationship_type')->toString() : null;
             // BIDIRECTIONAL: Default both to true for truly bidirectional relationships
             $asSource = $request->boolean('as_source', true);
             $asTarget = $request->boolean('as_target', true);
-            $includeDeleted = $request->boolean('include_deleted', false);
 
-            // Build query - use a Set to deduplicate by record_id
-            $relationshipsById = collect();
+            // Build query - keyed by record_id to deduplicate
+            $relationshipsById = [];
 
             if ($asSource) {
                 $query = $entity->relationshipsAsSource();
 
-                if ($relationshipType) {
+                if ($relationshipType !== null) {
                     $query->where('relationship_type', $relationshipType);
                 }
 
                 // Load both source and target for bidirectional display
-                $sourceRelationships = $query->with(['source', 'target', 'typeDefinition'])->get();
-                foreach ($sourceRelationships as $rel) {
+                foreach ($query->with(['source', 'target', 'typeDefinition'])->get() as $rel) {
                     $relationshipsById[$rel->record_id] = $rel;
                 }
             }
@@ -101,30 +300,23 @@ trait RelationshipControllerTrait
             if ($asTarget) {
                 $query = $entity->relationshipsAsTarget();
 
-                if ($relationshipType) {
+                if ($relationshipType !== null) {
                     $query->where('relationship_type', $relationshipType);
                 }
 
-                // Load both source and target for bidirectional display
-                $targetRelationships = $query->with(['source', 'target', 'typeDefinition'])->get();
-                foreach ($targetRelationships as $rel) {
-                    // Only add if not already present (deduplication by record_id)
-                    if (! isset($relationshipsById[$rel->record_id])) {
-                        $relationshipsById[$rel->record_id] = $rel;
-                    }
+                // Load both source and target for bidirectional display; only add if not already
+                // present (deduplication by record_id)
+                foreach ($query->with(['source', 'target', 'typeDefinition'])->get() as $rel) {
+                    $relationshipsById[$rel->record_id] ??= $rel;
                 }
             }
 
-            $relationships = $relationshipsById->values();
-
-            // If include_deleted is requested, also fetch from history table
-            if ($includeDeleted) {
-                // EntityRelationshipHistory not implemented yet — skip
-                // TODO: Implement when history table is available
-            }
+            $relationships = collect(array_values($relationshipsById));
 
             // API-MED-010: Filter cross-partition source/target entities from response
             $relationships = $this->filterCrossPartitionRelationships($relationships, $entity, $authenticatedUser);
+            // ...and every other end the caller may not read
+            $relationships = $this->redactUnreadableRelationshipEnds($relationships, $entity, $authenticatedUser);
 
             return response()->json([
                 'value' => true,
@@ -142,7 +334,9 @@ trait RelationshipControllerTrait
                 'result' => 'Entity not found',
                 'code' => 404,
             ], 404);
-        } catch (\Exception $e) {
+        } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) { // \Error too: an unknown morph type is Class-not-found, not an \Exception
             \Log::error('Failed to retrieve relationships', ['entity_id' => $id, 'error' => $e->getMessage()]);
 
             return response()->json([
@@ -193,9 +387,9 @@ trait RelationshipControllerTrait
             // Security: Check folder read access when listing relationships FOR a folder
             // Private folders can only have their relationships viewed by owner/admins
             if ($entity instanceof Folder) {
-                $canReadFolder = $authenticatedUser->is_system_user
+                $canReadFolder = $authenticatedUser->isSystemUser()
                     || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                    || $entity->created_by === $authenticatedUser->getKey()
+                    || $entity->created_by === $authenticatedUser->getRecordId()
                     || $entity->is_public;
 
                 if (! $canReadFolder) {
@@ -207,43 +401,37 @@ trait RelationshipControllerTrait
                 }
             }
 
+            // The record itself must be readable, not just in the caller's partition
+            if (! $this->canReadRelationshipRecord($entity, $authenticatedUser)) {
+                return $this->relationshipEntityUnreadableResponse();
+            }
+
             // BIDIRECTIONAL: Default both to true
             $asSource = $request->boolean('as_source', true);
             $asTarget = $request->boolean('as_target', true);
-            $includeDeleted = $request->boolean('include_deleted', false);
 
-            // Use a map to deduplicate by record_id
-            $relationshipsById = collect();
+            // Keyed by record_id to deduplicate
+            $relationshipsById = [];
 
             if ($asSource) {
-                $query = $entity->relationshipsAsSource();
-                $sourceRelationships = $query->with(['target', 'source', 'typeDefinition'])->get();
-                foreach ($sourceRelationships as $rel) {
+                foreach ($entity->relationshipsAsSource()->with(['target', 'source', 'typeDefinition'])->get() as $rel) {
                     $relationshipsById[$rel->record_id] = $rel;
                 }
             }
 
             if ($asTarget) {
-                $query = $entity->relationshipsAsTarget();
-                $targetRelationships = $query->with(['target', 'source', 'typeDefinition'])->get();
-                foreach ($targetRelationships as $rel) {
+                foreach ($entity->relationshipsAsTarget()->with(['target', 'source', 'typeDefinition'])->get() as $rel) {
                     // Only add if not already present (deduplication)
-                    if (! isset($relationshipsById[$rel->record_id])) {
-                        $relationshipsById[$rel->record_id] = $rel;
-                    }
+                    $relationshipsById[$rel->record_id] ??= $rel;
                 }
             }
 
-            $relationships = $relationshipsById->values();
-
-            // If include_deleted is requested, also fetch from history table
-            if ($includeDeleted) {
-                // EntityRelationshipHistory not implemented yet — skip
-                // TODO: Implement when history table is available
-            }
+            $relationships = collect(array_values($relationshipsById));
 
             // API-MED-010: Filter cross-partition source/target entities from response
             $relationships = $this->filterCrossPartitionRelationships($relationships, $entity, $authenticatedUser);
+            // ...and every other end the caller may not read
+            $relationships = $this->redactUnreadableRelationshipEnds($relationships, $entity, $authenticatedUser);
 
             $grouped = $relationships->groupBy('relationship_type');
 
@@ -262,7 +450,9 @@ trait RelationshipControllerTrait
                 'result' => 'Entity not found',
                 'code' => 404,
             ], 404);
-        } catch (\Exception $e) {
+        } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) { // \Error too: an unknown morph type is Class-not-found, not an \Exception
             \Log::error('Failed to retrieve relationships by type', ['entity_id' => $id, 'error' => $e->getMessage()]);
 
             return response()->json([
@@ -313,6 +503,14 @@ trait RelationshipControllerTrait
                 ], 422);
             }
 
+            // read from what the rules validated (strings, an array or null), not the raw input
+            $validated = $validator->validated();
+            $targetType = ArrayShape::string($validated, 'target_type', DataOrigin::Input);
+            $targetId = ArrayShape::string($validated, 'target_id', DataOrigin::Input);
+            $relationshipType = ArrayShape::string($validated, 'relationship_type', DataOrigin::Input);
+            // a JSON object (a list is no metadata: a 422 naming it)
+            $metadata = ArrayShape::objectOrNull($validated, 'metadata', DataOrigin::Input) ?? [];
+
             // SECURITY: Get user from attributes only (set by middleware) to prevent POST body injection
             $authenticatedUser = $this->getAuthenticatedUser($request);
 
@@ -326,13 +524,43 @@ trait RelationshipControllerTrait
                 ], 404);
             }
 
+            // attaching changes the entity: update access, not just read
+            if ($denied = $this->relationshipWriteDenied($entity, $authenticatedUser)) {
+                return $denied;
+            }
+
+            if ($invalid = $this->validateRelationshipTargets($targetType, [$targetId], $entity, $authenticatedUser)) {
+                return $invalid;
+            }
+
+            // create_inverse asks to write onto the target too: update access to it as well
+            if ($request->boolean('create_inverse')) {
+                $targetClass = Relation::getMorphedModel($targetType);
+                if ($targetClass === null) {
+                    // validateRelationshipTargets() above refuses an unknown target_type the same way
+                    return response()->json([
+                        'value' => false,
+                        'result' => 'Validation failed: unknown target_type',
+                        'code' => 422,
+                    ], 422);
+                }
+                $target = $targetClass::withoutGlobalScopes()->find($targetId);
+                if (! $this->canUpdateRelationshipRecord($target, $authenticatedUser)) {
+                    return response()->json([
+                        'value' => false,
+                        'result' => 'Permission denied: create_inverse needs edit access to the target',
+                        'code' => 403,
+                    ], 403);
+                }
+            }
+
             // Security: Check folder access when the source entity IS a folder
             // This prevents users from adding relationships via /folders/{id}/relationships
             // to folders they don't have write access to
             if ($entity instanceof Folder) {
-                $canWriteToSourceFolder = $authenticatedUser->is_system_user
+                $canWriteToSourceFolder = $authenticatedUser->isSystemUser()
                     || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                    || $entity->created_by === $authenticatedUser->getKey();
+                    || $entity->created_by === $authenticatedUser->getRecordId();
 
                 if (! $canWriteToSourceFolder) {
                     return response()->json([
@@ -343,11 +571,11 @@ trait RelationshipControllerTrait
                 }
             }
 
-            // Security: Check folder access when adding items TO a folder (target_type === 'folders')
-            if ($request->target_type === 'folders') {
-                $folderQuery = Folder::where('record_id', $request->target_id);
+            // Security: Check folder access when adding items TO a folder (any Folder alias)
+            if ($this->isFolderTargetType($targetType)) {
+                $folderQuery = Folder::where('record_id', $targetId);
                 // System admins bypass partition filtering
-                if (!$authenticatedUser->is_system_user) {
+                if (!$authenticatedUser->isSystemUser()) {
                     $folderQuery->where('partition_id', $entity->partition_id);
                 }
                 $folder = $folderQuery->first();
@@ -361,9 +589,9 @@ trait RelationshipControllerTrait
                 }
 
                 // Check if user can write to this folder (owned by user, or admin)
-                $canWriteToFolder = $authenticatedUser->is_system_user
+                $canWriteToFolder = $authenticatedUser->isSystemUser()
                     || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                    || $folder->created_by === $authenticatedUser->getKey();
+                    || $folder->created_by === $authenticatedUser->getRecordId();
 
                 if (! $canWriteToFolder) {
                     return response()->json([
@@ -374,29 +602,21 @@ trait RelationshipControllerTrait
                 }
             }
 
-            // Check permissions
-            if (method_exists($entity, 'canAttachEntity')) {
-                if (! $entity->canAttachEntity($authenticatedUser, $request->target_id, $request->relationship_type)) {
-                    return response()->json([
-                        'value' => false,
-                        'result' => 'Permission denied',
-                        'code' => 403,
-                    ], 403);
-                }
-            }
-
-            // Get created_by from the authenticated user (already retrieved above)
-            $createdBy = $authenticatedUser ? $authenticatedUser->getKey() : null;
+            // (A per-model hook, canAttachEntity(), used to be consulted here; its only
+            // implementation, the RelationshipPermissions trait, was used by no model and is
+            // deleted. The access check is relationshipWriteDenied() above.)
+            $createdBy = $authenticatedUser->getRecordId();
 
             // Create relationship
             $relationship = $entity->attachEntity(
-                $request->target_id,
-                $request->relationship_type,
-                $request->input('metadata', []),
+                $targetId,
+                $relationshipType,
+                $metadata,
                 [
-                    'target_type' => $request->target_type,
-                    'relationship_subtype' => $request->relationship_subtype,
-                    'priority' => $request->input('priority', 0),
+                    'target_type' => $targetType,
+                    'relationship_subtype' => ArrayShape::stringOrNull($validated, 'relationship_subtype', DataOrigin::Input),
+                    // 'nullable|integer': an int, or a digit string from a form body
+                    'priority' => $request->filled('priority') ? $request->integer('priority') : 0,
                     'is_primary' => $request->boolean('is_primary', false),
                     'create_inverse' => $request->boolean('create_inverse', false),
                     'created_by' => $createdBy,
@@ -415,12 +635,16 @@ trait RelationshipControllerTrait
                 'code' => 404,
             ], 404);
         } catch (\Illuminate\Validation\ValidationException $e) {
+            $first = collect($e->errors())->flatten()->first(fn ($message) => is_string($message));
+
             return response()->json([
                 'value' => false,
-                'result' => 'Validation failed: '.collect($e->errors())->flatten()->first(),
+                'result' => 'Validation failed: '.(is_string($first) ? $first : $e->getMessage()),
                 'code' => 422,
             ], 422);
-        } catch (\Exception $e) {
+        } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException $e) {
+            throw $e;
+        } catch (\Throwable $e) { // \Error too: an unknown morph type is Class-not-found, not an \Exception
             \Log::error('Failed to create relationship', [
                 'entity_id' => $id,
                 'target_type' => $request->target_type ?? null,
@@ -464,7 +688,7 @@ trait RelationshipControllerTrait
             // Get relationship with partition isolation - only find relationships in the entity's partition
             $relationshipQuery = EntityRelationship::where('record_id', $relationshipId);
             // System admins bypass partition filtering
-            if (!$authenticatedUser->is_system_user) {
+            if (!$authenticatedUser->isSystemUser()) {
                 $relationshipQuery->where('partition_id', $entity->partition_id);
             }
             $relationship = $relationshipQuery->first();
@@ -502,9 +726,9 @@ trait RelationshipControllerTrait
 
             // Security: Check folder access when the source entity IS a folder
             if ($entity instanceof Folder) {
-                $canWriteToSourceFolder = $authenticatedUser->is_system_user
+                $canWriteToSourceFolder = $authenticatedUser->isSystemUser()
                     || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                    || $entity->created_by === $authenticatedUser->getKey();
+                    || $entity->created_by === $authenticatedUser->getRecordId();
 
                 if (! $canWriteToSourceFolder) {
                     return response()->json([
@@ -515,14 +739,20 @@ trait RelationshipControllerTrait
                 }
             }
 
-            if (method_exists($entity, 'canUpdateRelationship') && $authenticatedUser) {
-                if (! $entity->canUpdateRelationship($authenticatedUser, $relationship)) {
-                    return response()->json([
-                        'value' => false,
-                        'result' => 'Permission denied',
-                        'code' => 403,
-                    ], 403);
-                }
+            // changing one of the entity's relationships changes the entity: update access
+            if ($denied = $this->relationshipWriteDenied($entity, $authenticatedUser)) {
+                return $denied;
+            }
+
+            // The other end must be readable too: the response returns the updated relationship
+            // with its target loaded.
+            $otherEnd = $relationship->source_id === $entityId ? $relationship->target : $relationship->source;
+            if ($otherEnd !== null && ! $this->canReadRelationshipRecord($otherEnd, $authenticatedUser)) {
+                return response()->json([
+                    'value' => false,
+                    'result' => 'Permission denied: cannot view the linked record',
+                    'code' => 403,
+                ], 403);
             }
 
             // Validate request
@@ -541,26 +771,31 @@ trait RelationshipControllerTrait
                 ], 422);
             }
 
-            // Update relationship
+            // Update relationship, from what the rules validated
+            $validated = $validator->validated();
             $updateData = [];
 
-            if ($request->has('metadata')) {
-                $updateData['metadata'] = $request->metadata;
+            if (array_key_exists('metadata', $validated)) {
+                // a JSON object or null (a list is no metadata: a 422 naming it)
+                $updateData['metadata'] = ArrayShape::objectOrNull($validated, 'metadata', DataOrigin::Input);
             }
 
-            if ($request->has('priority')) {
-                $updateData['priority'] = $request->priority;
+            if (array_key_exists('priority', $validated)) {
+                // 'nullable|integer': an int, a digit string from a form body, or null - the
+                // column's default, 0, as attachEntity() stores it (priority is NOT NULL: a null
+                // written here was an integrity-constraint error, a 500)
+                $updateData['priority'] = $request->filled('priority') ? $request->integer('priority') : 0;
             }
 
             if ($request->has('is_primary')) {
                 $updateData['is_primary'] = $request->boolean('is_primary');
             }
 
-            if ($request->has('relationship_subtype')) {
-                $updateData['relationship_subtype'] = $request->relationship_subtype;
+            if (array_key_exists('relationship_subtype', $validated)) {
+                $updateData['relationship_subtype'] = ArrayShape::stringOrNull($validated, 'relationship_subtype', DataOrigin::Input);
             }
 
-            $updateData['updated_by'] = $authenticatedUser ? $authenticatedUser->getKey() : null;
+            $updateData['updated_by'] = $authenticatedUser->getRecordId();
 
             $relationship->update($updateData);
 
@@ -575,7 +810,9 @@ trait RelationshipControllerTrait
                 'result' => 'Entity not found',
                 'code' => 404,
             ], 404);
-        } catch (\Exception $e) {
+        } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) { // \Error too: an unknown morph type is Class-not-found, not an \Exception
             \Log::error('Failed to update relationship', ['entity_id' => $id, 'relationship_id' => $relationshipId, 'error' => $e->getMessage()]);
 
             return response()->json([
@@ -613,7 +850,7 @@ trait RelationshipControllerTrait
             // Get relationship with partition isolation - only find relationships in the entity's partition
             $relationshipQuery = EntityRelationship::where('record_id', $relationshipId);
             // System admins bypass partition filtering
-            if (!$authenticatedUser->is_system_user) {
+            if (!$authenticatedUser->isSystemUser()) {
                 $relationshipQuery->where('partition_id', $entity->partition_id);
             }
             $relationship = $relationshipQuery->first();
@@ -651,9 +888,9 @@ trait RelationshipControllerTrait
 
             // Security: Check folder access when the source entity IS a folder
             if ($entity instanceof Folder) {
-                $canWriteToSourceFolder = $authenticatedUser->is_system_user
+                $canWriteToSourceFolder = $authenticatedUser->isSystemUser()
                     || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                    || $entity->created_by === $authenticatedUser->getKey();
+                    || $entity->created_by === $authenticatedUser->getRecordId();
 
                 if (! $canWriteToSourceFolder) {
                     return response()->json([
@@ -664,19 +901,15 @@ trait RelationshipControllerTrait
                 }
             }
 
-            if (method_exists($entity, 'canDeleteRelationship') && $authenticatedUser) {
-                if (! $entity->canDeleteRelationship($authenticatedUser, $relationship)) {
-                    return response()->json([
-                        'value' => false,
-                        'result' => 'Permission denied',
-                        'code' => 403,
-                    ], 403);
-                }
+            // removing a link changes the entity: update access (the other end need not be
+            // readable — an editor can remove a link they cannot follow)
+            if ($denied = $this->relationshipWriteDenied($entity, $authenticatedUser)) {
+                return $denied;
             }
 
             // Archive and delete relationship
-            $deletedBy = $authenticatedUser ? $authenticatedUser->getKey() : null;
-            if (! $deletedBy) {
+            $deletedBy = $authenticatedUser->getRecordId();
+            if ($deletedBy === '') {
                 return response()->json([
                     'value' => false,
                     'result' => 'Cannot delete: User ID required for audit trail',
@@ -697,7 +930,9 @@ trait RelationshipControllerTrait
                 'result' => 'Entity not found',
                 'code' => 404,
             ], 404);
-        } catch (\Exception $e) {
+        } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) { // \Error too: an unknown morph type is Class-not-found, not an \Exception
             \Log::error('Failed to delete relationship', ['entity_id' => $id, 'relationship_id' => $relationshipId, 'error' => $e->getMessage()]);
 
             return response()->json([
@@ -745,6 +980,14 @@ trait RelationshipControllerTrait
                 ], 422);
             }
 
+            // read from what the rules validated: two strings, a list of strings, an array or null
+            $validated = $validator->validated();
+            $targetType = ArrayShape::string($validated, 'target_type', DataOrigin::Input);
+            $relationshipType = ArrayShape::string($validated, 'relationship_type', DataOrigin::Input);
+            // 'entities' => 'array' also passes {"a": "id"}: only a list is a list of ids (a 422)
+            $entityIds = ArrayShape::stringList($validated, 'entities', DataOrigin::Input);
+            $metadata = ArrayShape::objectOrNull($validated, 'metadata', DataOrigin::Input) ?? [];
+
             // Get the authenticated user using the proper method chain
             // SECURITY: Get user from attributes only (set by middleware) to prevent POST body injection
             $authenticatedUser = $this->getAuthenticatedUser($request);
@@ -759,11 +1002,20 @@ trait RelationshipControllerTrait
                 ], 404);
             }
 
+            // sync attaches and detaches: update access to the entity
+            if ($denied = $this->relationshipWriteDenied($entity, $authenticatedUser)) {
+                return $denied;
+            }
+
+            if ($invalid = $this->validateRelationshipTargets($targetType, $entityIds, $entity, $authenticatedUser)) {
+                return $invalid;
+            }
+
             // Security: Check folder access when the source entity IS a folder
             if ($entity instanceof Folder) {
-                $canWriteToSourceFolder = $authenticatedUser->is_system_user
+                $canWriteToSourceFolder = $authenticatedUser->isSystemUser()
                     || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                    || $entity->created_by === $authenticatedUser->getKey();
+                    || $entity->created_by === $authenticatedUser->getRecordId();
 
                 if (! $canWriteToSourceFolder) {
                     return response()->json([
@@ -774,12 +1026,12 @@ trait RelationshipControllerTrait
                 }
             }
 
-            // Security: Check folder access when syncing items TO folders (target_type === 'folders')
-            if ($request->target_type === 'folders') {
-                foreach ($request->entities as $folderId) {
+            // Security: Check folder access when syncing items TO folders (any Folder alias)
+            if ($this->isFolderTargetType($targetType)) {
+                foreach ($entityIds as $folderId) {
                     $folderQuery = Folder::where('record_id', $folderId);
                     // System admins bypass partition filtering
-                    if (!$authenticatedUser->is_system_user) {
+                    if (!$authenticatedUser->isSystemUser()) {
                         $folderQuery->where('partition_id', $entity->partition_id);
                     }
                     $folder = $folderQuery->first();
@@ -793,9 +1045,9 @@ trait RelationshipControllerTrait
                     }
 
                     // Check if user can write to this folder (owned by user, or admin)
-                    $canWriteToFolder = $authenticatedUser->is_system_user
+                    $canWriteToFolder = $authenticatedUser->isSystemUser()
                         || $authenticatedUser->isPartitionAdmin($entity->partition_id)
-                        || $folder->created_by === $authenticatedUser->getKey();
+                        || $folder->created_by === $authenticatedUser->getRecordId();
 
                     if (! $canWriteToFolder) {
                         return response()->json([
@@ -807,15 +1059,15 @@ trait RelationshipControllerTrait
                 }
             }
 
-            $createdBy = $authenticatedUser ? $authenticatedUser->getKey() : null;
+            $createdBy = $authenticatedUser->getRecordId();
 
             // Sync relationships
             $results = $entity->syncEntities(
-                $request->target_type,
-                $request->entities,
-                $request->relationship_type,
+                $targetType,
+                $entityIds,
+                $relationshipType,
                 [
-                    'metadata' => $request->input('metadata', []),
+                    'metadata' => $metadata,
                     'created_by' => $createdBy,
                 ]
             );
@@ -838,7 +1090,9 @@ trait RelationshipControllerTrait
                 'result' => 'Entity not found',
                 'code' => 404,
             ], 404);
-        } catch (\Exception $e) {
+        } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
+        } catch (\Throwable $e) { // \Error too: an unknown morph type is Class-not-found, not an \Exception
             \Log::error('Failed to sync relationships', ['entity_id' => $id, 'error' => $e->getMessage()]);
 
             return response()->json([
@@ -857,33 +1111,39 @@ trait RelationshipControllerTrait
      * Partition admins can access their administered partitions.
      * Regular users can only access entities in their assigned partitions.
      *
-     * @param  mixed  $entity  The entity to check access for
-     * @param  mixed  $user  The authenticated user
+     * (BaseController had a variant taking the Request, which this overrode and nothing called:
+     * removed, so both parameters are typed.)
+     *
      * @return bool True if user can access the entity's partition
      */
-    protected function canAccessEntityPartition($entity, $user): bool
+    protected function canAccessEntityPartition(?\Illuminate\Database\Eloquent\Model $entity, ?IdentityUserContract $user): bool
     {
-        if (! $user || ! $entity) {
+        if ($user === null || $entity === null) {
             return false;
         }
 
         // System admins can access all partitions
-        if ($user->is_system_user) {
+        if ($user->isSystemUser()) {
             return true;
         }
 
-        // Check if entity has partition_id
-        if (! isset($entity->partition_id) || $entity->partition_id === null) {
-            return true; // Entity has no partition restriction
+        // An entity without a partition (no partition_id, or null) has no partition restriction
+        $partitionId = $entity->getAttribute('partition_id');
+        if ($partitionId === null) {
+            return true;
+        }
+        // partition_id columns are strings: anything else is no partition anyone is in
+        if (! is_string($partitionId)) {
+            return false;
         }
 
         // Partition admins can access their administered partition
-        if ($user->isPartitionAdmin($entity->partition_id)) {
+        if ($user->isPartitionAdmin($partitionId)) {
             return true;
         }
 
         // Regular users can only access entities in their home partition
-        return $user->partition_id === $entity->partition_id;
+        return $user->getPartitionId() === $partitionId;
     }
 
     /**
@@ -894,10 +1154,10 @@ trait RelationshipControllerTrait
      * 1. Have a different partition_id than the requested entity
      * 2. The user doesn't have access to
      *
-     * @param  \Illuminate\Support\Collection  $relationships  Collection of relationships
-     * @param  mixed  $entity  The requested entity
-     * @param  mixed  $user  The authenticated user
-     * @return \Illuminate\Support\Collection Sanitized relationships
+     * @param  \Illuminate\Support\Collection<int, EntityRelationship>  $relationships  Collection of relationships
+     * @param  \Illuminate\Database\Eloquent\Model  $entity  The requested entity
+     * @param  IdentityUserContract  $user  The authenticated user
+     * @return \Illuminate\Support\Collection<int, EntityRelationship> Sanitized relationships
      */
     protected function filterCrossPartitionRelationships($relationships, $entity, $user): \Illuminate\Support\Collection
     {
@@ -939,10 +1199,9 @@ trait RelationshipControllerTrait
     }
 
     /**
-     * Find entity by ID.
-     * This method should be implemented in the controller.
-     *
-     * @return mixed
+     * The controller's record by id (null: none), a model that uses HasUnifiedRelationships
+     * (relationshipsAsSource(), attachEntity(), syncEntities(), ...). Every using controller
+     * declares its own model (NotesController: ?Note).
      */
-    abstract protected function findEntity(string $id);
+    abstract protected function findEntity(string $id): ?\Illuminate\Database\Eloquent\Model;
 }

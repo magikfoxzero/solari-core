@@ -27,6 +27,26 @@ abstract class BaseApiFormRequest extends FormRequest
     }
 
     /**
+     * The partition this request works in, resolved like BaseController::getPartitionId()
+     * (PartitionContext: the middleware-validated attribute, else the partition headers' single
+     * value), then the user's home partition. For partition-scoped rules, e.g.
+     * Rule::exists('tags', 'record_id')->where('partition_id', $this->currentPartitionId()).
+     *
+     * The user is read through the contract (getPartitionId()): `->partition_id` is null on any
+     * implementer that is not the Eloquent model, which made such a rule match no partition.
+     */
+    protected function currentPartitionId(): ?string
+    {
+        $partitionId = \NewSolari\Core\Http\PartitionContext::current($this);
+        if ($partitionId !== null && $partitionId !== '') {
+            return $partitionId;
+        }
+        $user = $this->attributes->get('authenticated_user');
+
+        return $user instanceof \NewSolari\Core\Contracts\IdentityUserContract ? $user->getPartitionId() : null;
+    }
+
+    /**
      * Handle a failed validation attempt.
      * Returns JSON response matching the API standard format.
      *

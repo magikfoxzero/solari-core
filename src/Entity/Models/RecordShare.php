@@ -3,6 +3,7 @@
 namespace NewSolari\Core\Entity\Models;
 
 use NewSolari\Core\Entity\BaseEntity;
+use NewSolari\Core\Support\IdentityModels;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
@@ -56,6 +57,8 @@ class RecordShare extends BaseEntity
 
     /**
      * Get the shareable entity (polymorphic).
+     *
+     * @return MorphTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function shareable(): MorphTo
     {
@@ -64,32 +67,41 @@ class RecordShare extends BaseEntity
 
     /**
      * Get the user this record is shared with.
+     *
+     * @return BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function sharedWithUser(): BelongsTo
     {
-        return $this->belongsTo(app('identity.user_model'), 'shared_with_user_id', 'record_id');
+        return $this->belongsTo(IdentityModels::user(), 'shared_with_user_id', 'record_id');
     }
 
     /**
      * Get the user who created the share.
+     *
+     * @return BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function sharedByUser(): BelongsTo
     {
-        return $this->belongsTo(app('identity.user_model'), 'shared_by', 'record_id');
+        return $this->belongsTo(IdentityModels::user(), 'shared_by', 'record_id');
     }
 
     /**
      * Get the partition this share belongs to.
+     *
+     * @return BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function partition(): BelongsTo
     {
-        return $this->belongsTo(app('identity.partition_model'), 'partition_id', 'record_id');
+        return $this->belongsTo(IdentityModels::partition(), 'partition_id', 'record_id');
     }
 
     // Scopes
 
     /**
      * Scope to filter shares for a specific entity.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeForEntity(Builder $query, string $type, string $id): Builder
     {
@@ -98,6 +110,9 @@ class RecordShare extends BaseEntity
 
     /**
      * Scope to filter shares for a specific user.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeForUser(Builder $query, string $userId): Builder
     {
@@ -106,6 +121,9 @@ class RecordShare extends BaseEntity
 
     /**
      * Scope to filter active (non-expired, non-deleted) shares.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeActive(Builder $query): Builder
     {
@@ -118,6 +136,9 @@ class RecordShare extends BaseEntity
 
     /**
      * Scope to filter shares within a partition.
+     *
+     * @param  Builder<static>  $query  static: BelongsToPartition::scopeInPartition()'s type
+     * @return Builder<static>
      */
     public function scopeInPartition(Builder $query, string $partitionId): Builder
     {
@@ -126,6 +147,9 @@ class RecordShare extends BaseEntity
 
     /**
      * Scope to filter shares with a specific permission level.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeWithPermission(Builder $query, string $permission): Builder
     {
@@ -164,7 +188,7 @@ class RecordShare extends BaseEntity
             return false;
         }
 
-        if ($this->shared_with_user_id !== $user->record_id) {
+        if ($this->shared_with_user_id !== $user->getRecordId()) {
             return false;
         }
 

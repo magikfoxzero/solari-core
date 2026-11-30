@@ -4,8 +4,11 @@ namespace NewSolari\Core\Entity\Models;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Validator;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\DataOrigin;
 
 class RelationshipTypeRegistry extends Model
 {
@@ -40,7 +43,7 @@ class RelationshipTypeRegistry extends Model
     /**
      * The attributes that are mass assignable.
      *
-     * @var array
+     * @var list<string>
      */
     protected $fillable = [
         'type_key',
@@ -64,7 +67,7 @@ class RelationshipTypeRegistry extends Model
     /**
      * The attributes that should be cast.
      *
-     * @var array
+     * @var array<string, string>
      */
     protected $casts = [
         'allows_duplicates' => 'boolean',
@@ -112,6 +115,8 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Get the inverse relationship type.
+     *
+     * @return \Illuminate\Database\Eloquent\Relations\BelongsTo<self, $this>
      */
     public function inverseType()
     {
@@ -120,6 +125,9 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Scope a query to only include active relationship types.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeActive(Builder $query): Builder
     {
@@ -128,6 +136,9 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Scope a query to only include system relationship types.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeSystem(Builder $query): Builder
     {
@@ -136,6 +147,9 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Scope a query to only include custom (non-system) relationship types.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeCustom(Builder $query): Builder
     {
@@ -144,6 +158,9 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Scope a query to filter by category.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeInCategory(Builder $query, string $category): Builder
     {
@@ -152,6 +169,9 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Scope a query to filter by plugin.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeForPlugin(Builder $query, string $pluginId): Builder
     {
@@ -168,10 +188,15 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Get the metadata schema.
+     *
+     * @return array<string, mixed>|null
      */
     public function getMetadataSchema(): ?array
     {
-        return $this->metadata_schema;
+        // a JSON Schema is an object; a stored list is our own malformed data (a logged 500)
+        return $this->metadata_schema === null
+            ? null
+            : ArrayShape::asObject($this->metadata_schema, DataOrigin::Internal, 'metadata_schema');
     }
 
     /**
@@ -217,16 +242,18 @@ class RelationshipTypeRegistry extends Model
     /**
      * Validate metadata against the schema.
      *
+     * @param  array<string, mixed>  $metadata
      * @throws \Illuminate\Validation\ValidationException
      */
     public function validateMetadata(array $metadata): bool
     {
-        if (! $this->metadata_schema) {
+        $schema = $this->getMetadataSchema();
+        if (! $schema) {
             return true;
         }
 
         // Convert JSON Schema to Laravel validation rules
-        $rules = $this->jsonSchemaToValidationRules($this->metadata_schema);
+        $rules = $this->jsonSchemaToValidationRules($schema);
 
         if (empty($rules)) {
             return true;
@@ -243,36 +270,44 @@ class RelationshipTypeRegistry extends Model
 
     /**
      * Convert JSON Schema to Laravel validation rules.
+     *
+     * @param  array<string, mixed>  $schema
+     * @return array<string, list<string>>
      */
     protected function jsonSchemaToValidationRules(array $schema): array
     {
         $rules = [];
 
-        if (! isset($schema['properties'])) {
+        // A stored schema is our own data: a part of the wrong shape (properties not an object, a
+        // property definition not an object, required not a list of names) is a logged 500
+        // (DataOrigin::Internal), not a TypeError or a silently skipped rule.
+        $properties = ArrayShape::objectOrNull($schema, 'properties');
+        if ($properties === null) {
             return $rules;
         }
+        $required = isset($schema['required']) ? ArrayShape::stringList($schema, 'required') : [];
 
-        foreach ($schema['properties'] as $field => $definition) {
+        foreach (array_keys($properties) as $field) {
+            $definition = ArrayShape::object($properties, $field);
             $fieldRules = [];
 
             // Check if field is required
-            if (isset($schema['required']) && in_array($field, $schema['required'])) {
+            if (in_array($field, $required, true)) {
                 $fieldRules[] = 'required';
-            } elseif (isset($definition['required']) && $definition['required']) {
+            } elseif (ArrayShape::boolOrNull($definition, 'required') === true) {
                 $fieldRules[] = 'required';
             } else {
                 $fieldRules[] = 'nullable';
             }
 
             // Add type validation
-            if (isset($definition['type'])) {
-                switch ($definition['type']) {
+            $type = ArrayShape::stringOrNull($definition, 'type');
+            if ($type !== null) {
+                switch ($type) {
                     case 'string':
                         $fieldRules[] = 'string';
-                        if (isset($definition['format'])) {
-                            if ($definition['format'] === 'date-time') {
-                                $fieldRules[] = 'date';
-                            }
+                        if (ArrayShape::stringOrNull($definition, 'format') === 'date-time') {
+                            $fieldRules[] = 'date';
                         }
                         break;
                     case 'integer':
@@ -311,8 +346,9 @@ class RelationshipTypeRegistry extends Model
      */
     public function setConfigValue(string $key, mixed $value): self
     {
+        // Arr::set(): data_set() on an array, typed (data_set's target is a by-reference mixed)
         $config = $this->config ?? [];
-        data_set($config, $key, $value);
+        Arr::set($config, $key, $value);
         $this->config = $config;
 
         return $this;
@@ -321,7 +357,7 @@ class RelationshipTypeRegistry extends Model
     /**
      * Get all active relationship types (cached).
      *
-     * @return \Illuminate\Support\Collection
+     * @return \Illuminate\Database\Eloquent\Collection<int, self>
      */
     public static function getAllActive()
     {
@@ -335,7 +371,7 @@ class RelationshipTypeRegistry extends Model
     /**
      * Get all relationship types grouped by category (cached).
      *
-     * @return \Illuminate\Support\Collection
+     * @return \Illuminate\Support\Collection<array-key, \Illuminate\Database\Eloquent\Collection<int, self>>
      */
     public static function getAllByCategory()
     {
@@ -349,7 +385,7 @@ class RelationshipTypeRegistry extends Model
     /**
      * Find a relationship type by type key (cached).
      *
-     * @return static|null
+     * @return self|null from the cached getAllActive() (base-class instances)
      */
     public static function findByTypeKey(string $typeKey): ?self
     {
@@ -361,11 +397,12 @@ class RelationshipTypeRegistry extends Model
     /**
      * Register a new relationship type.
      *
+     * @param  array<string, mixed>  $attributes  column values ($fillable)
      * @return static
      */
     public static function register(array $attributes): self
     {
-        return static::create($attributes);
+        return static::query()->create($attributes);
     }
 
     /**

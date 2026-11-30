@@ -58,16 +58,20 @@ trait BelongsToPartition
      *
      * To use: If your model doesn't have partition(), you can call:
      *   $this->getPartitionRelation()
+     *
+     * @return BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function getPartitionRelation(): BelongsTo
     {
-        $partitionModel = app('identity.partition_model');
-        return $this->belongsTo($partitionModel, 'partition_id', 'record_id');
+        return $this->belongsTo(\NewSolari\Core\Support\IdentityModels::partition(), 'partition_id', 'record_id');
     }
 
     /**
      * Scope to query records in a specific partition.
      * Removes the automatic partition scope and filters by the given partition.
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
      */
     public function scopeInPartition(Builder $query, string $partitionId): Builder
     {
@@ -76,8 +80,23 @@ trait BelongsToPartition
     }
 
     /**
+     * inPartition() under the name PartitionScope used to register as a Builder macro
+     * (`Model::forPartition($id)`), which analysis could not see. A scope now, like the others.
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
+     */
+    public function scopeForPartition(Builder $query, string $partitionId): Builder
+    {
+        return $this->scopeInPartition($query, $partitionId);
+    }
+
+    /**
      * Scope to query records without partition filtering.
      * Use with caution - only for admin/system operations.
+     *
+     * @param  Builder<static>  $query
+     * @return Builder<static>
      */
     public function scopeWithoutPartitionScope(Builder $query): Builder
     {
@@ -89,6 +108,6 @@ trait BelongsToPartition
      */
     public function belongsToPartitionId(string $partitionId): bool
     {
-        return $this->partition_id === $partitionId;
+        return $this->getAttribute('partition_id') === $partitionId;
     }
 }

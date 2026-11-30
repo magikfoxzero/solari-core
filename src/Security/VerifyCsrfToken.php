@@ -7,6 +7,7 @@ use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\App;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -26,6 +27,8 @@ class VerifyCsrfToken
 {
     /**
      * Handle an incoming request.
+     *
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -33,11 +36,11 @@ class VerifyCsrfToken
             return $next($request);
         }
 
-        $csrfCookieName = config('jwt.csrf_cookie.name', 'XSRF-TOKEN');
+        $csrfCookieName = Config::string('jwt.csrf_cookie.name', 'XSRF-TOKEN');
 
         // The header contains the encrypted blob that JavaScript read from document.cookie.
         // We must decrypt it to compare against the decrypted cookie value.
-        $headerToken = $this->decryptHeader($request->header('X-XSRF-TOKEN'));
+        $headerToken = $this->decryptHeader($request->headers->get('X-XSRF-TOKEN'));
 
         if (! $headerToken) {
             return $this->reject($request, 'missing');
@@ -52,7 +55,7 @@ class VerifyCsrfToken
         }
 
         // Check if the header matches ANY of the XSRF-TOKEN cookies
-        $rawHeader = $request->header('Cookie', '');
+        $rawHeader = $request->headers->get('Cookie', '');
         $fromRawHeader = ! empty($rawHeader);
         $matched = false;
 
@@ -94,7 +97,11 @@ class VerifyCsrfToken
         $header = urldecode($header);
 
         try {
+            // decrypt(..., unserialize: false) gives the plaintext string
             $value = App::make('encrypter')->decrypt($header, false);
+            if (! is_string($value)) {
+                return null;
+            }
 
             // Strip Laravel's cookie value prefix if present
             if (class_exists(\Illuminate\Cookie\CookieValuePrefix::class)) {
@@ -111,6 +118,8 @@ class VerifyCsrfToken
      * Extract all values for a cookie name from the raw Cookie header.
      * PHP's $_COOKIE only keeps one value per name, but browsers can send
      * duplicates when cookies are set on different domains/paths.
+     *
+     * @return list<string>
      */
     private function getAllCookieValues(Request $request, string $name): array
     {
@@ -118,7 +127,7 @@ class VerifyCsrfToken
 
         // Parse raw Cookie header to find ALL values for this name
         // (browsers can send duplicates when cookies are set on different domains)
-        $header = $request->header('Cookie', '');
+        $header = $request->headers->get('Cookie', '');
         if ($header) {
             foreach (explode(';', $header) as $part) {
                 $part = trim($part);
@@ -128,10 +137,12 @@ class VerifyCsrfToken
             }
         }
 
-        // Fallback: if no raw header (e.g., in tests), use Laravel's cookie bag
+        // Fallback: if no raw header (e.g., in tests), use Laravel's cookie bag. Only a string is
+        // a token: a cookie sent as XSRF-TOKEN[]=... is an array in the bag, and it reached
+        // hash_equals() (or decryptCookieValue(string)) as one, a TypeError, so a 500.
         if (empty($values)) {
             $cookie = $request->cookie($name);
-            if ($cookie) {
+            if (is_string($cookie) && $cookie !== '') {
                 $values[] = $cookie;
             }
         }
@@ -146,6 +157,9 @@ class VerifyCsrfToken
     {
         try {
             $decrypted = App::make('encrypter')->decrypt($value, false);
+            if (! is_string($decrypted)) {
+                return null;
+            }
 
             if (class_exists(\Illuminate\Cookie\CookieValuePrefix::class)) {
                 $decrypted = \Illuminate\Cookie\CookieValuePrefix::remove($decrypted);
@@ -171,7 +185,7 @@ class VerifyCsrfToken
         // Note: we intentionally do NOT skip based on Bearer token presence alone,
         // because an attacker could add a dummy Authorization header to bypass CSRF.
         // Native apps never send cookies (withCredentials=false), so they hit this check.
-        $cookieName = config('jwt.cookie.name', 'solari_access_token');
+        $cookieName = Config::string('jwt.cookie.name', 'solari_access_token');
         if (! $request->cookie($cookieName)) {
             return true;
         }

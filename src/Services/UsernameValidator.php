@@ -8,7 +8,7 @@ use NewSolari\Core\Security\NaughtyWordsFilter;
  * Username validation service.
  *
  * Validates usernames against:
- * - Reserved system usernames (configurable via RESERVED_USERNAMES env)
+ * - Reserved system usernames (RESERVED_USERNAMES env, read as config('security.reserved_usernames'))
  * - Naughty words filter (configured via NAUGHTY_WORDS_LIST env)
  *
  * Default reserved usernames include:
@@ -56,21 +56,23 @@ class UsernameValidator
     }
 
     /**
-     * Load reserved usernames from environment variable.
+     * Load reserved usernames from config('security.reserved_usernames') (RESERVED_USERNAMES).
      *
      * Expected format: RESERVED_USERNAMES="admin,root,test,magik,partition"
-     * If not set, uses DEFAULT_RESERVED list.
+     * If not set, uses DEFAULT_RESERVED list. Read through config, not env(): once config is
+     * cached env() returns null here, and the deployment's list (which adds e.g. 'magik' and
+     * 'partition' to the defaults) would silently fall back to DEFAULT_RESERVED.
      */
     protected function loadReservedUsernames(): void
     {
-        $envValue = env('RESERVED_USERNAMES', '');
+        $configured = config('security.reserved_usernames', '');
 
-        if (empty($envValue)) {
-            // Use defaults if no env configured
+        if (empty($configured) || ! is_string($configured)) {
+            // Use defaults if nothing is configured
             $this->reservedUsernames = self::DEFAULT_RESERVED;
         } else {
             // Parse CSV string
-            $words = array_map('trim', explode(',', $envValue));
+            $words = array_map('trim', explode(',', $configured));
             $this->reservedUsernames = array_values(array_filter($words, fn ($w) => ! empty($w)));
         }
 

@@ -75,7 +75,9 @@ trait SoftDeletes
             return false;
         }
 
-        $this->deleted = true;
+        // setAttribute()/getAttribute(): what $this->deleted does through Model::__set/__get,
+        // spelled out because the trait cannot declare its host's 'deleted' column
+        $this->setAttribute('deleted', true);
         $result = $this->save();
 
         // Fire deleted event
@@ -121,7 +123,13 @@ trait SoftDeletes
             return false;
         }
 
-        $this->deleted = false;
+        $this->setAttribute('deleted', false);
+        // A restored record is deleted by no one: clear deleted_by where the table has it. Only
+        // SoftDeleteCascade's restore cascade cleared it, for children whose $fillable listed it;
+        // a record restored itself kept the deleter of its old deletion.
+        if (\NewSolari\Core\Entity\TableColumns::has($this, 'deleted_by')) {
+            $this->setAttribute('deleted_by', null);
+        }
         $result = $this->save();
 
         // Fire restored event
@@ -137,14 +145,14 @@ trait SoftDeletes
      */
     public function trashed(): bool
     {
-        return $this->deleted === true;
+        return $this->getAttribute('deleted') === true;
     }
 
     /**
      * Include soft deleted records in the query.
      *
-     * @param  Builder  $query
-     * @return Builder
+     * @param  Builder<static>  $query
+     * @return Builder<static>
      */
     public function scopeWithDeleted(Builder $query): Builder
     {
@@ -154,8 +162,8 @@ trait SoftDeletes
     /**
      * Only include soft deleted records in the query.
      *
-     * @param  Builder  $query
-     * @return Builder
+     * @param  Builder<static>  $query
+     * @return Builder<static>
      */
     public function scopeOnlyDeleted(Builder $query): Builder
     {
@@ -166,7 +174,7 @@ trait SoftDeletes
     /**
      * Register a "restoring" model event callback.
      *
-     * @param  \Closure|string  $callback
+     * @param  \Illuminate\Events\QueuedClosure|callable|array<array-key, mixed>|class-string  $callback  what registerModelEvent() takes (a string is a listener class)
      * @return void
      */
     public static function restoring($callback): void
@@ -177,7 +185,7 @@ trait SoftDeletes
     /**
      * Register a "restored" model event callback.
      *
-     * @param  \Closure|string  $callback
+     * @param  \Illuminate\Events\QueuedClosure|callable|array<array-key, mixed>|class-string  $callback  what registerModelEvent() takes (a string is a listener class)
      * @return void
      */
     public static function restored($callback): void

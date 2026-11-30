@@ -4,6 +4,7 @@ namespace NewSolari\Core\Console;
 
 use NewSolari\Core\Entity\Models\IdempotencyKey;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Config;
 
 /**
  * Cleanup Idempotency Keys Command
@@ -38,7 +39,7 @@ class CleanupIdempotencyKeysCommand extends Command
     public function handle(): int
     {
         $isDryRun = $this->option('dry-run');
-        $batchSize = config('idempotency.cleanup_batch_size', 1000);
+        $batchSize = Config::integer('idempotency.cleanup_batch_size', 1000); // config/idempotency.php casts it
 
         $expiredCount = IdempotencyKey::expired()->count();
 
@@ -79,8 +80,11 @@ class CleanupIdempotencyKeysCommand extends Command
 
         // Delete in batches to avoid memory issues
         while (true) {
+            // the query builder's delete() (what the Eloquent builder's forwards to, typed): the
+            // number of rows deleted
             $deleted = IdempotencyKey::expired()
                 ->limit($batchSize)
+                ->toBase()
                 ->delete();
 
             if ($deleted === 0) {

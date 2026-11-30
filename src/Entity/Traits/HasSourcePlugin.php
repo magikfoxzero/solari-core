@@ -11,6 +11,12 @@ namespace NewSolari\Core\Entity\Traits;
  * Required columns in the entity table:
  * - source_plugin: string|null - The plugin that created this entity (e.g., 'investigations')
  * - source_record_id: string|null - The specific record ID from the source plugin
+ *
+ * Declared below for every model that uses the trait (PHPStan applies a trait's property tags
+ * to its users); tests/Unit/Entity/BaseEntityCommonColumnsTest checks each user's table has them.
+ *
+ * @property string|null $source_plugin
+ * @property string|null $source_record_id
  */
 trait HasSourcePlugin
 {
@@ -31,8 +37,8 @@ trait HasSourcePlugin
      * Scope query to only include entities created natively (not from meta-apps).
      * Use this in native mini-app controllers to hide investigation-created entities.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder  $query
-     * @return \Illuminate\Database\Eloquent\Builder
+     * @param  \Illuminate\Database\Eloquent\Builder<self>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<self>
      */
     public function scopeNative($query)
     {
@@ -42,9 +48,9 @@ trait HasSourcePlugin
     /**
      * Scope query to only include entities created from a specific plugin.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder  $query
+     * @param  \Illuminate\Database\Eloquent\Builder<self>  $query
      * @param  string  $plugin  The plugin identifier (e.g., 'investigations')
-     * @return \Illuminate\Database\Eloquent\Builder
+     * @return \Illuminate\Database\Eloquent\Builder<self>
      */
     public function scopeFromPlugin($query, string $plugin)
     {
@@ -54,10 +60,10 @@ trait HasSourcePlugin
     /**
      * Scope query to only include entities created from a specific record.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder  $query
+     * @param  \Illuminate\Database\Eloquent\Builder<self>  $query
      * @param  string  $plugin  The plugin identifier
      * @param  string  $recordId  The source record ID
-     * @return \Illuminate\Database\Eloquent\Builder
+     * @return \Illuminate\Database\Eloquent\Builder<self>
      */
     public function scopeFromRecord($query, string $plugin, string $recordId)
     {

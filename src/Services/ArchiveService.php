@@ -3,15 +3,23 @@
 namespace NewSolari\Core\Services;
 
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use NewSolari\Core\Support\ArrayShape;
 
 /**
  * Service for archiving soft-deleted records and GDPR purging.
  *
  * Archives records that have been soft-deleted for longer than the configured
  * retention period. Also provides GDPR-compliant hard-delete functionality.
+ *
+ * Settings come from config/archive.php, which casts its env values (retention_days, batch_size,
+ * chunk_delay_ms are ints, archive_purge_days an int or null): they are read with the checking
+ * getters, and a value of the wrong type is a misconfiguration (a logged 500).
+ *
+ * @phpstan-type TableConfig array{priority: int, enabled: bool, cascade: list<string>}
  */
 class ArchiveService
 {
@@ -27,7 +35,7 @@ class ArchiveService
     {
         $config = $this->getTableConfig($tableName);
 
-        if (! $config || ! ($config['enabled'] ?? true)) {
+        if ($config === null || ! $config['enabled']) {
             return new ArchiveResult(
                 table: $tableName,
                 archived: 0,
@@ -37,9 +45,19 @@ class ArchiveService
             );
         }
 
-        $retentionDays = config('archive.retention_days', 30);
-        $batchSize = config('archive.batch_size', 500);
-        $chunkDelayMs = config('archive.chunk_delay_ms', 100);
+        if ($reason = $this->unarchivableReason($tableName, $ignoreRetention, $partitionId)) {
+            return new ArchiveResult(
+                table: $tableName,
+                archived: 0,
+                failed: 0,
+                skipped: 0,
+                message: $reason
+            );
+        }
+
+        $retentionDays = Config::integer('archive.retention_days', 30);
+        $batchSize = Config::integer('archive.batch_size', 500);
+        $chunkDelayMs = Config::integer('archive.chunk_delay_ms', 100);
         $archiveTable = $this->getArchiveTableName($tableName);
 
         // Verify archive table exists
@@ -89,8 +107,7 @@ class ArchiveService
             }
 
             // Handle cascade children
-            $cascadeTables = $config['cascade'] ?? [];
-            foreach ($cascadeTables as $childTable) {
+            foreach ($config['cascade'] as $childTable) {
                 $childResult = $this->archiveOrphanedChildren($childTable, $tableName, $partitionId);
                 $totalArchived += $childResult['archived'];
                 $totalFailed += $childResult['failed'];
@@ -136,7 +153,7 @@ class ArchiveService
         $tables = $this->getEnabledTables();
 
         // Sort by priority
-        uasort($tables, fn ($a, $b) => ($a['priority'] ?? 99) <=> ($b['priority'] ?? 99));
+        uasort($tables, fn ($a, $b) => $a['priority'] <=> $b['priority']);
 
         foreach ($tables as $tableName => $config) {
             $results[$tableName] = $this->archiveTable($tableName, $partitionId, $ignoreRetention);
@@ -155,12 +172,16 @@ class ArchiveService
      */
     public function getEligibleCount(string $tableName, ?string $partitionId = null, bool $ignoreRetention = false): int
     {
+        if ($this->unarchivableReason($tableName, $ignoreRetention, $partitionId)) {
+            return 0;
+        }
+
         $query = DB::table($tableName)
             ->where('deleted', true);
 
         // Only apply retention filter if not ignoring it
         if (! $ignoreRetention) {
-            $retentionDays = config('archive.retention_days', 30);
+            $retentionDays = Config::integer('archive.retention_days', 30);
             $cutoffDate = now()->subDays($retentionDays);
             $query->where('updated_at', '<', $cutoffDate);
         }
@@ -233,9 +254,8 @@ class ArchiveService
 
                 // Handle cascade deletions
                 $config = $this->getTableConfig($tableName);
-                $cascadeTables = $config['cascade'] ?? [];
 
-                foreach ($cascadeTables as $childTable) {
+                foreach ($config['cascade'] ?? [] as $childTable) {
                     $cascadeDeleted += $this->gdprPurgeCascade($childTable, $tableName, $recordId);
                 }
 
@@ -357,10 +377,10 @@ class ArchiveService
      */
     public function purgeArchiveTable(string $tableName, bool $ignoreRetention = false): PurgeResult
     {
-        $purgeDays = config('archive.archive_purge_days');
+        $purgeDays = $this->purgeDays();
 
         // If purge days is not set and not ignoring retention, purging is disabled
-        if (! $ignoreRetention && (! $purgeDays || $purgeDays <= 0)) {
+        if (! $ignoreRetention && ($purgeDays === null || $purgeDays <= 0)) {
             return new PurgeResult(
                 table: $tableName,
                 purged: 0,
@@ -380,8 +400,8 @@ class ArchiveService
             );
         }
 
-        $batchSize = config('archive.batch_size', 500);
-        $chunkDelayMs = config('archive.chunk_delay_ms', 100);
+        $batchSize = Config::integer('archive.batch_size', 500);
+        $chunkDelayMs = Config::integer('archive.chunk_delay_ms', 100);
         $cutoffDate = $ignoreRetention ? now() : now()->subDays($purgeDays);
         $totalPurged = 0;
         $totalFailed = 0;
@@ -454,7 +474,7 @@ class ArchiveService
         $tables = $this->getEnabledTables();
 
         // Sort by priority (reverse order - purge lower priority first)
-        uasort($tables, fn ($a, $b) => ($b['priority'] ?? 99) <=> ($a['priority'] ?? 99));
+        uasort($tables, fn ($a, $b) => $b['priority'] <=> $a['priority']);
 
         foreach ($tables as $tableName => $config) {
             $results[$tableName] = $this->purgeArchiveTable($tableName, $ignoreRetention);
@@ -478,10 +498,10 @@ class ArchiveService
             return 0;
         }
 
-        $purgeDays = config('archive.archive_purge_days');
+        $purgeDays = $this->purgeDays();
 
         // If purge days is not set and not ignoring retention, return 0
-        if (! $ignoreRetention && (! $purgeDays || $purgeDays <= 0)) {
+        if (! $ignoreRetention && ($purgeDays === null || $purgeDays <= 0)) {
             return 0;
         }
 
@@ -515,6 +535,9 @@ class ArchiveService
 
     /**
      * Archive a batch of records.
+     *
+     * @param  Collection<int, \stdClass>  $records
+     * @return array{archived: int, failed: int}
      */
     protected function archiveBatch(string $sourceTable, string $archiveTable, Collection $records): array
     {
@@ -559,6 +582,8 @@ class ArchiveService
 
     /**
      * Archive orphaned child records (children whose parents have been archived).
+     *
+     * @return array{archived: int, failed: int}
      */
     protected function archiveOrphanedChildren(string $childTable, string $parentTable, ?string $partitionId): array
     {
@@ -578,13 +603,15 @@ class ArchiveService
         // Get the foreign key column name (convention: {singular_parent}_id)
         $parentFk = $this->getParentForeignKey($parentTable);
 
-        // Check if child table has this foreign key
-        if (! Schema::hasColumn($childTable, $parentFk)) {
+        // Check if child table has this foreign key, and the partition_id a partition-limited
+        // run filters on (see unarchivableReason())
+        if (! Schema::hasColumn($childTable, $parentFk)
+            || ($partitionId && ! Schema::hasColumn($childTable, 'partition_id'))) {
             return ['archived' => $archived, 'failed' => $failed];
         }
 
-        $batchSize = config('archive.batch_size', 500);
-        $chunkDelayMs = config('archive.chunk_delay_ms', 100);
+        $batchSize = Config::integer('archive.batch_size', 500);
+        $chunkDelayMs = Config::integer('archive.chunk_delay_ms', 100);
 
         // Find child records where parent no longer exists in main table
         while (true) {
@@ -683,21 +710,97 @@ class ArchiveService
     }
 
     /**
+     * Why a configured table cannot be archived, or null if it can.
+     *
+     * config/archive.php is static while schemas move on: it still listed tables a migration
+     * dropped (note_tags, blocknote_tags, investigation_tags) and chat_room_members, which has
+     * no updated_at. Querying those threw, aborting archive:records for every other table.
+     * Without updated_at the retention period cannot be applied, so the table is skipped
+     * rather than having all its deleted rows archived regardless of age.
+     */
+    protected function unarchivableReason(string $tableName, bool $ignoreRetention, ?string $partitionId = null): ?string
+    {
+        if (! Schema::hasTable($tableName)) {
+            return "Table '{$tableName}' does not exist";
+        }
+        if (! Schema::hasColumn($tableName, 'deleted')) {
+            return "Table '{$tableName}' has no 'deleted' column";
+        }
+        if (! $ignoreRetention && ! Schema::hasColumn($tableName, 'updated_at')) {
+            return "Table '{$tableName}' has no 'updated_at' column to apply the retention period to";
+        }
+        // A run limited to one partition (--partition) can't tell which of these rows are that
+        // partition's: identity_partitions has no partition_id. Filtering on it anyway was MySQL
+        // ERROR 1054, which aborted `archive:records --partition` for every table (SQLite
+        // compared the string 'partition_id' and matched nothing).
+        if ($partitionId !== null && $partitionId !== '' && ! Schema::hasColumn($tableName, 'partition_id')) {
+            return "Table '{$tableName}' has no 'partition_id' column: skipped in a run limited to one partition";
+        }
+
+        return null;
+    }
+
+    /**
      * Get configuration for a specific table.
+     *
+     * @return TableConfig|null
      */
     protected function getTableConfig(string $tableName): ?array
     {
-        return config("archive.tables.{$tableName}");
+        return $this->configuredTables()[$tableName] ?? null;
     }
 
     /**
      * Get all enabled tables.
+     *
+     * @return array<string, TableConfig>
      */
     protected function getEnabledTables(): array
     {
-        $tables = config('archive.tables', []);
+        return array_filter($this->configuredTables(), fn (array $config) => $config['enabled']);
+    }
 
-        return array_filter($tables, fn ($config) => $config['enabled'] ?? true);
+    /**
+     * archive.tables, every entry read with its defaults (priority 99, enabled, no cascade). Our
+     * own config: an entry of the wrong shape is a MalformedDataException naming it (a logged 500).
+     *
+     * @return array<string, TableConfig>
+     */
+    private function configuredTables(): array
+    {
+        $tables = Config::array('archive.tables', []);
+        $configured = [];
+        foreach (array_keys($tables) as $table) {
+            $entry = ArrayShape::object($tables, $table);
+            $configured[(string) $table] = [
+                'priority' => ArrayShape::intOrNull($entry, 'priority') ?? 99,
+                'enabled' => ArrayShape::boolOrNull($entry, 'enabled') ?? true,
+                'cascade' => array_key_exists('cascade', $entry) ? ArrayShape::stringList($entry, 'cascade') : [],
+            ];
+        }
+
+        return $configured;
+    }
+
+    /**
+     * archive.archive_purge_days: whole days, or null (purging disabled).
+     */
+    private function purgeDays(): ?int
+    {
+        $days = config('archive.archive_purge_days');
+        if ($days !== null && ! is_int($days)) {
+            throw new \InvalidArgumentException('Configuration value for key [archive.archive_purge_days] must be an integer or null.');
+        }
+
+        return $days;
+    }
+
+    /**
+     * The log channel of the archive operations (archive.logging.channel).
+     */
+    private function logChannel(): string
+    {
+        return Config::string('archive.logging.channel', 'single');
     }
 
     /**
@@ -709,7 +812,7 @@ class ArchiveService
             return;
         }
 
-        Log::channel(config('archive.logging.channel', 'single'))->info('Archive operation completed', [
+        Log::channel($this->logChannel())->info('Archive operation completed', [
             'table' => $table,
             'partition_id' => $partitionId,
             'archived' => $archived,
@@ -723,7 +826,7 @@ class ArchiveService
      */
     protected function logGdprPurge(string $table, string $recordId, int $mainDeleted, int $archiveDeleted, int $cascadeDeleted): void
     {
-        Log::channel(config('archive.logging.channel', 'single'))->info('GDPR purge completed', [
+        Log::channel($this->logChannel())->info('GDPR purge completed', [
             'operation' => 'gdpr_purge',
             'table' => $table,
             'record_id' => $recordId,
@@ -739,7 +842,7 @@ class ArchiveService
      */
     protected function logGdprPurgeByUser(string $userId, int $mainDeleted, int $archiveDeleted): void
     {
-        Log::channel(config('archive.logging.channel', 'single'))->info('GDPR purge by user completed', [
+        Log::channel($this->logChannel())->info('GDPR purge by user completed', [
             'operation' => 'gdpr_purge_by_user',
             'user_id' => $userId,
             'main_deleted' => $mainDeleted,
@@ -757,7 +860,7 @@ class ArchiveService
             return;
         }
 
-        Log::channel(config('archive.logging.channel', 'single'))->info('Archive purge operation completed', [
+        Log::channel($this->logChannel())->info('Archive purge operation completed', [
             'operation' => 'archive_purge',
             'table' => $table,
             'purged' => $purged,
@@ -785,6 +888,9 @@ class ArchiveResult
         return $this->failed === 0 && ! str_starts_with($this->message, 'Archive failed');
     }
 
+    /**
+     * @return array{table: string, archived: int, failed: int, skipped: int, message: string, success: bool}
+     */
     public function toArray(): array
     {
         return [
@@ -816,6 +922,9 @@ class GdprPurgeResult
         return $this->mainDeleted + $this->archiveDeleted + $this->cascadeDeleted;
     }
 
+    /**
+     * @return array{success: bool, main_deleted: int, archive_deleted: int, cascade_deleted: int, total_deleted: int, message: string}
+     */
     public function toArray(): array
     {
         return [
@@ -846,6 +955,9 @@ class PurgeResult
         return $this->failed === 0 && ! str_starts_with($this->message, 'Purge failed');
     }
 
+    /**
+     * @return array{table: string, purged: int, failed: int, message: string, success: bool}
+     */
     public function toArray(): array
     {
         return [

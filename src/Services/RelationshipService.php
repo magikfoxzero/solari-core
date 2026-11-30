@@ -4,7 +4,7 @@ namespace NewSolari\Core\Services;
 
 use NewSolari\Core\Constants\ApiConstants;
 use NewSolari\Core\Entity\Models\EntityRelationship;
-// EntityRelationshipHistory removed — feature not implemented
+use NewSolari\Core\Support\ArrayShape;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
@@ -27,6 +27,9 @@ class RelationshipService
 
     /**
      * Create a new relationship.
+     *
+     * @param  array<string, mixed>  $metadata  free-form, checked against the type's schema
+     * @param  array<string, mixed>  $options  partition_id (required), created_by, relationship_subtype, priority, is_primary
      */
     public function create(
         string $sourceType,
@@ -41,11 +44,14 @@ class RelationshipService
         $this->entityTypeService->validate($sourceType);
         $this->entityTypeService->validate($targetType);
 
-        // Validate relationship type
+        // Validate relationship type (throws for an unknown or inactive one)
         $this->relationshipTypeService->validate($relationshipType);
 
-        // Get relationship type definition
+        // Get relationship type definition (validate() found it; read again, it is cached)
         $typeDef = $this->relationshipTypeService->get($relationshipType);
+        if ($typeDef === null) {
+            throw new \InvalidArgumentException("Unknown relationship type: {$relationshipType}");
+        }
 
         // Validate metadata if required
         if ($typeDef->requiresMetadata() && empty($metadata)) {
@@ -53,12 +59,13 @@ class RelationshipService
         }
 
         // Validate metadata against schema
-        if ($typeDef && ! empty($metadata)) {
+        if (! empty($metadata)) {
             $this->relationshipTypeService->validateMetadata($relationshipType, $metadata);
         }
 
         // Validate partition_id is provided
-        if (empty($options['partition_id'])) {
+        $partitionId = $options['partition_id'] ?? null;
+        if (! is_string($partitionId) || $partitionId === '') {
             throw new \InvalidArgumentException('partition_id is required in options');
         }
 
@@ -69,9 +76,9 @@ class RelationshipService
         }
 
         // Wrap database operations in transaction for atomicity
-        return DB::transaction(function () use ($sourceType, $sourceId, $targetType, $targetId, $relationshipType, $metadata, $options, $typeDef, $createdBy) {
+        return DB::transaction(function () use ($sourceType, $sourceId, $targetType, $targetId, $relationshipType, $metadata, $options, $typeDef, $createdBy, $partitionId) {
             // Check for duplicates if not allowed
-            if ($typeDef && ! $typeDef->allowsDuplicates()) {
+            if (! $typeDef->allowsDuplicates()) {
                 $existing = $this->find($sourceType, $sourceId, $targetType, $targetId, $relationshipType);
                 if ($existing) {
                     // Update existing instead
@@ -90,7 +97,7 @@ class RelationshipService
                 'metadata' => $metadata,
                 'priority' => $options['priority'] ?? ApiConstants::DEFAULT_PRIORITY,
                 'is_primary' => $options['is_primary'] ?? false,
-                'partition_id' => $options['partition_id'],
+                'partition_id' => $partitionId,
                 'created_by' => $createdBy,
             ]);
 
@@ -100,7 +107,7 @@ class RelationshipService
                 'source_id' => $sourceId,
                 'target_type' => $targetType,
                 'target_id' => $targetId,
-                'partition_id' => $options['partition_id'] ?? null,
+                'partition_id' => $partitionId,
             ];
 
             // Clear caches only after transaction commits successfully
@@ -124,7 +131,8 @@ class RelationshipService
     /**
      * Update an existing relationship.
      *
-     * @param  array  $options  Options including optional 'partition_id' for validation
+     * @param  array<string, mixed>  $metadata  free-form, checked against the type's schema
+     * @param  array<string, mixed>  $options  Options including optional 'partition_id' for validation
      *
      * @throws \Illuminate\Auth\Access\AuthorizationException
      */
@@ -194,17 +202,23 @@ class RelationshipService
                 );
             });
 
-            return $relationship->fresh();
+            // refresh(), not fresh(): this instance reloaded, never null (it throws if the row
+            // is gone)
+            return $relationship->refresh();
         });
     }
 
     /**
-     * Delete a relationship (archives to history table before deleting).
+     * Soft-delete a relationship (deleted = true; the row stays).
      *
-     * @param  array  $options  Options including 'partition_id' for validation and 'deleted_by' for audit
-     * @return EntityRelationshipHistory The archived history record
+     * The archive table (EntityRelationshipHistory) was replaced by the soft-delete column in
+     * 2025-12 ("Replace archive tables with soft delete pattern"); this method kept the old
+     * return type while returning true, so every call ended in a TypeError after the delete.
+     *
+     * @param  array<string, mixed>  $options  Options including 'partition_id' for validation and 'deleted_by' for audit
+     * @return bool true once the relationship is soft-deleted
      */
-    public function delete(string $recordId, array $options = []): EntityRelationshipHistory
+    public function delete(string $recordId, array $options = []): bool
     {
         // Build query with optional partition filter for security
         $query = EntityRelationship::where('record_id', $recordId);
@@ -291,6 +305,8 @@ class RelationshipService
 
     /**
      * Find relationships by source.
+     *
+     * @return Collection<int, EntityRelationship>
      */
     public function findBySource(
         string $sourceType,
@@ -308,6 +324,8 @@ class RelationshipService
 
     /**
      * Find relationships by target.
+     *
+     * @return Collection<int, EntityRelationship>
      */
     public function findByTarget(
         string $targetType,
@@ -325,6 +343,8 @@ class RelationshipService
 
     /**
      * Find relationships by type.
+     *
+     * @return Collection<int, EntityRelationship>
      */
     public function findByType(string $relationshipType, ?string $partitionId = null): Collection
     {
@@ -340,7 +360,10 @@ class RelationshipService
     /**
      * Sync relationships between a source and multiple targets.
      *
-     * @param  array  $options  Options including 'atomic' (bool) - if true, any error causes full rollback
+     * @param  list<string>  $targetIds
+     * @param  array<string, mixed>  $metadata  free-form, checked against the type's schema
+     * @param  array<string, mixed>  $options  Options including 'atomic' (bool) - if true, any error causes full rollback
+     * @return array{attached: list<string>, detached: list<string>, updated: list<string>, errors: list<array{operation: string, target_id: string, error: string}>}
      */
     public function sync(
         string $sourceType,
@@ -420,8 +443,12 @@ class RelationshipService
             // Update existing if metadata provided
             if (! empty($metadata)) {
                 foreach ($toUpdate as $targetId) {
+                    // outside the try: the catch logs its id ($toUpdate is a subset of $existing's keys)
+                    $relationship = $existing->get($targetId);
+                    if ($relationship === null) {
+                        continue;
+                    }
                     try {
-                        $relationship = $existing[$targetId];
                         $this->update($relationship->record_id, $metadata, $options);
                         $results['updated'][] = $relationship->record_id;
                     } catch (\Exception $e) {
@@ -445,8 +472,12 @@ class RelationshipService
 
             // Detach removed relationships
             foreach ($toDetach as $targetId) {
+                // outside the try: the catch logs its id ($toDetach is a subset of $existing's keys)
+                $relationship = $existing->get($targetId);
+                if ($relationship === null) {
+                    continue;
+                }
                 try {
-                    $relationship = $existing[$targetId];
                     $this->delete($relationship->record_id);
                     $results['detached'][] = $relationship->record_id;
                 } catch (\Exception $e) {
@@ -473,25 +504,32 @@ class RelationshipService
 
     /**
      * Get relationship statistics.
+     *
+     * @return array{total_relationships: int, total_deleted: int, by_type: array<string, int>, total_types: int}
      */
     public function getStatistics(?string $partitionId = null): array
     {
         $query = EntityRelationship::query();
-        $historyQuery = EntityRelationshipHistory::query();
+        // Deleted relationships are soft-deleted rows now (the EntityRelationshipHistory archive
+        // table this used to count was dropped in 2025-12; the class no longer exists).
+        $deletedQuery = EntityRelationship::onlyDeleted();
 
         if ($partitionId) {
             $query->inPartition($partitionId);
-            $historyQuery->where('partition_id', $partitionId);
+            $deletedQuery->inPartition($partitionId);
         }
 
         $total = $query->count();
-        $byType = $query->select('relationship_type', DB::raw('count(*) as count'))
+        // count(*) arrives as an int or, from some drivers, its digits
+        $byType = [];
+        foreach ($query->select('relationship_type', DB::raw('count(*) as count'))
             ->groupBy('relationship_type')
-            ->pluck('count', 'relationship_type')
-            ->toArray();
+            ->pluck('count', 'relationship_type') as $type => $count) {
+            $byType[(string) $type] = is_numeric($count) ? (int) $count : 0;
+        }
 
-        // Get count of archived (deleted) relationships from history table
-        $deleted = $historyQuery->count();
+        // Count of soft-deleted relationships
+        $deleted = $deletedQuery->count();
 
         return [
             'total_relationships' => $total,
@@ -504,34 +542,39 @@ class RelationshipService
     /**
      * Bulk create relationships.
      *
-     * @param  array  $relationships  Array of relationship data
+     * @param  list<array<string, mixed>>  $relationships  each: source_type, source_id, target_type, target_id, relationship_type, metadata?, options?
+     * @param  array<string, mixed>  $options
+     * @return Collection<int, EntityRelationship>
      */
     public function bulkCreate(array $relationships, array $options = []): Collection
     {
-        $created = collect();
-
-        DB::transaction(function () use ($relationships, $options, &$created) {
+        $created = DB::transaction(function () use ($relationships, $options) {
+            $created = [];
             foreach ($relationships as $relData) {
                 try {
+                    // a malformed entry (MalformedDataException) is logged and skipped like any
+                    // other that fails
                     $relationship = $this->create(
-                        $relData['source_type'],
-                        $relData['source_id'],
-                        $relData['target_type'],
-                        $relData['target_id'],
-                        $relData['relationship_type'],
-                        $relData['metadata'] ?? [],
-                        array_merge($options, $relData['options'] ?? [])
+                        ArrayShape::string($relData, 'source_type'),
+                        ArrayShape::string($relData, 'source_id'),
+                        ArrayShape::string($relData, 'target_type'),
+                        ArrayShape::string($relData, 'target_id'),
+                        ArrayShape::string($relData, 'relationship_type'),
+                        ArrayShape::objectOrNull($relData, 'metadata') ?? [],
+                        array_merge($options, ArrayShape::objectOrNull($relData, 'options') ?? [])
                     );
-                    $created->push($relationship);
+                    $created[] = $relationship;
                 } catch (\Exception $e) {
                     Log::error('Failed to create relationship in bulk: '.$e->getMessage(), [
                         'relationship' => $relData,
                     ]);
                 }
             }
+
+            return $created;
         });
 
-        return $created;
+        return collect($created);
     }
 
     /**
@@ -539,7 +582,7 @@ class RelationshipService
      *
      * Uses chunked processing to avoid OOM for entities with many relationships.
      *
-     * @param  array  $options  Options including 'deleted_by' for audit trail and 'chunk_size' (default 100)
+     * @param  array<string, mixed>  $options  Options including 'deleted_by' for audit trail and 'chunk_size' (default 100)
      * @return int Number of relationships deleted
      */
     public function deleteAllForEntity(string $entityType, string $entityId, array $options = []): int
@@ -550,6 +593,9 @@ class RelationshipService
         }
 
         $chunkSize = $options['chunk_size'] ?? 100;
+        if (! is_int($chunkSize) || $chunkSize < 1) {
+            throw new \InvalidArgumentException('chunk_size must be a positive integer');
+        }
         $totalDeleted = 0;
 
         // Process deletions in chunks to avoid OOM

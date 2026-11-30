@@ -10,6 +10,9 @@ class RelationshipDeleted
 {
     use Dispatchable, SerializesModels;
 
+    /**
+     * @var EntityRelationship
+     */
     public $relationship;
 
     /**

@@ -21,7 +21,7 @@ class SecurityHeadersMiddleware
     /**
      * Handle an incoming request.
      *
-     * @return mixed
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {

@@ -10,6 +10,9 @@ class RelationshipUpdating
 {
     use Dispatchable, SerializesModels;
 
+    /**
+     * @var EntityRelationship
+     */
     public $relationship;
 
     /**

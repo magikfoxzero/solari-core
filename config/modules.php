@@ -24,6 +24,23 @@ return [
     'cache_ttl' => (int) env('MODULE_CACHE_TTL', 3600),
 
     /*
+    | MODULE_<SLUG>_ENABLED for discovered modules (slug: the module id upper-cased, '-' as '_',
+    | e.g. MODULE_EVENT_PLANNING_ENABLED), keyed by slug, with env()'s value. Collected here so
+    | the toggles survive `config:cache`: ModuleRegistry::isEnabled() used to call env() itself,
+    | which returns null once config is cached, silently re-enabling a module turned off this way.
+    */
+    'env_toggles' => (static function (): array {
+        $toggles = [];
+        foreach (array_keys(array_merge(getenv() ?: [], $_ENV, $_SERVER)) as $name) {
+            if (is_string($name) && preg_match('/^MODULE_([A-Z0-9_]+)_ENABLED$/', $name, $m) === 1) {
+                $toggles[$m[1]] = env($name);
+            }
+        }
+
+        return $toggles;
+    })(),
+
+    /*
     |--------------------------------------------------------------------------
     | Core Module Toggles
     |--------------------------------------------------------------------------

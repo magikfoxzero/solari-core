@@ -54,6 +54,42 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Raw Fields and Routes
+    |--------------------------------------------------------------------------
+    |
+    | raw_fields: fields stored exactly as sent - text that is data, not
+    | markup (LLM prompt templates keep their <answer>-style tags, '<' and '&').
+    | A plain name matches a TOP-LEVEL field only; a nested field must be listed
+    | as its dotted path, '*' standing for one key segment. Top-level password,
+    | passphrase and secret fields are always raw (hard-coded in the
+    | middleware) so what gets hashed is what the user typed; nested ones are
+    | sanitized like any other text (any free-form object could name a key
+    | '..._password' and store markup otherwise).
+    |
+    | raw_routes: path prefixes that are not sanitized at all. /api/ai/* is
+    | service-token-only and carries LLM input from other services.
+    |
+    | Plain-text fields (everything not rich text or raw) have tags removed but
+    | are otherwise kept as typed - no HTML entity encoding.
+    |
+    */
+
+    'raw_fields' => [
+        // inventory CSV import body: one string holding many cells; sanitizing it as one value
+        // cut out everything between a '<' in one cell and a '>' in a later one. Each
+        // imported row is sanitized on its own (InventoryObjectsPlugin importRowFilter).
+        'csv_data',
+        'prompt_text',
+        'system_prompt',
+        'prompts.*.prompt_text', // prompt import; '*' is one key segment
+    ],
+
+    'raw_routes' => [
+        'api/ai/',
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Allowed HTML Tags
     |--------------------------------------------------------------------------
     |
@@ -73,7 +109,7 @@ return [
     |
     | Routes that should allow enhanced HTML including images. These routes
     | bypass the standard sanitization and use a more permissive set of
-    | allowed tags and attributes (including img with data: URLs).
+    | allowed tags (including img with data: URLs).
     |
     */
 
@@ -88,24 +124,8 @@ return [
         'img', 's', 'span', 'div',
     ],
 
-    'enhanced_allowed_attributes' => [
-        'a' => ['href', 'title', 'target', 'rel'],
-        'img' => ['src', 'alt', 'title', 'class', 'width', 'data-size'],
-    ],
-
-    /*
-    |--------------------------------------------------------------------------
-    | Allowed HTML Attributes
-    |--------------------------------------------------------------------------
-    |
-    | Attributes that are permitted on specific HTML tags. Attributes not
-    | listed here will be stripped from the tag.
-    |
-    */
-
-    'allowed_attributes' => [
-        'a' => ['href', 'title'],
-    ],
+    // Attributes per tag are not configurable: SecurityMiddleware::buildHtmlPurifierAllowedString()
+    // holds the one reviewed allowlist.
 
     /*
     |--------------------------------------------------------------------------
@@ -117,5 +137,34 @@ return [
     |
     */
 
-    'max_request_size' => env('SECURITY_MAX_REQUEST_SIZE', 2147483648), // 2GB default
+    // bytes, an int (env() gives the digits as text). Not a whole number: false, which
+    // SecurityMiddleware refuses (a misconfiguration, loud) - never 0, which means no limit
+    'max_request_size' => filter_var(env('SECURITY_MAX_REQUEST_SIZE', 2147483648), FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]), // 2GB default
+
+    /*
+    |--------------------------------------------------------------------------
+    | Shared Security Cache Database
+    |--------------------------------------------------------------------------
+    |
+    | Redis database for the 'solari-shared' cache store (token revocation, see
+    | NewSolari\Core\Security\TokenRevocation). Separate from the cache database
+    | so `cache:clear` (FLUSHDB) can't wipe it. Every app must use the same value.
+    |
+    */
+
+    'shared_cache_redis_db' => (int) env('REDIS_SHARED_DB', 2),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Reserved Usernames
+    |--------------------------------------------------------------------------
+    |
+    | Comma-separated usernames nobody may register (exact, or as a prefix),
+    | read by NewSolari\Core\Services\UsernameValidator. Empty: its built-in
+    | DEFAULT_RESERVED list. Read here, not in the validator, so it survives
+    | `config:cache` (env() outside config/ returns null once config is cached).
+    |
+    */
+
+    'reserved_usernames' => env('RESERVED_USERNAMES', ''),
 ];

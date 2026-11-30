@@ -5,23 +5,43 @@ namespace NewSolari\Core\Plugin;
 use NewSolari\Core\Contracts\IdentityUserContract;
 use NewSolari\Core\Entity\BaseEntity;
 use NewSolari\Core\Entity\Models\EntityRelationship;
-use NewSolari\Folders\Models\Folder;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\DataOrigin;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 
+/**
+ * A mini-app: one data model (its records), CRUD, access rules, list queries.
+ *
+ * Generic in the data model, so callers get the plugin's own model type from getDataModel(),
+ * getDataQuery() and createDataItem(): a plugin declares it with `@extends MiniAppBase<Note>`.
+ * Undeclared, it is BaseEntity, as before (the template's default, so a plugin that does not
+ * declare it is not missing a type). Code that takes any mini-app (MiniAppControllerTrait) takes
+ * `MiniAppBase<*>`.
+ *
+ * @template TEntity of BaseEntity = BaseEntity
+ */
 abstract class MiniAppBase extends PluginBase
 {
-    /**
-     * Data model class for this mini-app
-     */
-    protected $dataModel;
+    // (A `$dataModel` property was here, read and written by nothing: the model is
+    // getDataModel()'s.)
 
     /**
      * Whether this mini-app supports public data (partition-wide access)
+     *
+     * @var bool
      */
     protected $supportsPublicData = true;
+
+    /**
+     * Column names per table (as array keys), for whitelisting query-string filters.
+     *
+     * @var array<string, array<string, int>>
+     */
+    private static array $columnCache = [];
 
     /**
      * MiniAppBase constructor
@@ -34,11 +54,16 @@ abstract class MiniAppBase extends PluginBase
 
     /**
      * Get the data model class
+     *
+     * @return class-string<TEntity>
      */
     abstract public function getDataModel(): string;
 
     /**
-     * Get data validation rules
+     * Get data validation rules: attribute => rule string, a rule object, or a list of rules
+     * (strings and rule objects).
+     *
+     * @return array<string, string|object|list<string|object>>
      */
     abstract public function getValidationRules(): array;
 
@@ -57,30 +82,31 @@ abstract class MiniAppBase extends PluginBase
     public function checkDataAccess(BaseEntity $entity, IdentityUserContract $user, string $action = 'read'): bool
     {
         // System admins can do anything
-        if ($user->is_system_user) {
+        if ($user->isSystemUser()) {
             return true;
         }
 
-        // Must be in same partition
-        if ($user->partition_id !== $entity->partition_id) {
+        // Must be in same partition (a record with no partition is in no one's)
+        $entityPartitionId = $entity->partitionIdOrNull();
+        if ($entityPartitionId === null || $user->getPartitionId() !== $entityPartitionId) {
             Log::debug('Data access denied: partition mismatch', [
                 'plugin' => $this->getId(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
                 'entity_id' => $entity->record_id,
                 'action' => $action,
-                'user_partition' => $user->partition_id,
-                'entity_partition' => $entity->partition_id,
+                'user_partition' => $user->getPartitionId(),
+                'entity_partition' => $entityPartitionId,
             ]);
             return false;
         }
 
         // Check partition admin status
-        if ($user->isPartitionAdmin($entity->partition_id)) {
+        if ($user->isPartitionAdmin($entityPartitionId)) {
             return true;
         }
 
         // Check ownership
-        if ($entity->created_by === $user->record_id) {
+        if ($entity->createdByOrNull() === $user->getRecordId()) {
             return true;
         }
 
@@ -99,12 +125,12 @@ abstract class MiniAppBase extends PluginBase
 
         Log::debug('Data access denied', [
             'plugin' => $this->getId(),
-            'user_id' => $user->record_id,
+            'user_id' => $user->getRecordId(),
             'entity_id' => $entity->record_id,
             'action' => $action,
             'is_public' => $entity->{$this->getPrivacyField()} ?? false,
-            'user_partition' => $user->partition_id,
-            'entity_partition' => $entity->partition_id,
+            'user_partition' => $user->getPartitionId(),
+            'entity_partition' => $entityPartitionId,
         ]);
 
         return false;
@@ -117,27 +143,30 @@ abstract class MiniAppBase extends PluginBase
     public function canUserChangePrivacy(BaseEntity $entity, IdentityUserContract $user): bool
     {
         // System admins can do anything
-        if ($user->is_system_user) {
+        if ($user->isSystemUser()) {
             return true;
         }
 
-        // Must be in same partition
-        if ($user->partition_id !== $entity->partition_id) {
+        // Must be in same partition (a record with no partition is in no one's)
+        $entityPartitionId = $entity->partitionIdOrNull();
+        if ($entityPartitionId === null || $user->getPartitionId() !== $entityPartitionId) {
             return false;
         }
 
         // Partition admin
-        if ($user->isPartitionAdmin($entity->partition_id)) {
+        if ($user->isPartitionAdmin($entityPartitionId)) {
             return true;
         }
 
         // Owner
-        return $entity->created_by === $user->record_id;
+        return $entity->createdByOrNull() === $user->getRecordId();
     }
 
     /**
      * Validate data before creation/update
      *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
      * @throws \Illuminate\Validation\ValidationException
      */
     public function validateData(array $data, string $operation, IdentityUserContract $user, ?BaseEntity $existingEntity = null): array
@@ -152,14 +181,18 @@ abstract class MiniAppBase extends PluginBase
         // Set default values before validation
         $dataWithDefaults = $data;
 
-        // Capture the session partition from the request before clearing protected fields.
-        // This partition_id comes from the X-Partition-ID header and has been validated
-        // by the authentication middleware. It represents the partition the user is
-        // currently logged into, which may differ from their default partition.
-        $sessionPartitionId = $data['partition_id'] ?? null;
+        // A partition the data names. It was taken as "the session partition, from the
+        // X-Partition-ID header": it is whatever the caller put in $data - the client's body
+        // (storeWithPlugin() passed $request->all()), a FormRequest's validated partition_id, a
+        // plugin's home partition. Now only storedPartition() decides (the request's validated
+        // partition; a named one only where there is none).
+        $namedPartition = $data['partition_id'] ?? null;
+        $namedPartition = is_string($namedPartition) && $namedPartition !== '' ? $namedPartition : null;
 
-        // Protect system fields from user input
-        $protectedFields = ['record_id', 'created_by', 'partition_id', 'updated_by'];
+        // Protect system fields from user input (deleted_by: only a deletion sets it -
+        // BaseEntity::deleteWithValidation(), which now writes it whatever $fillable lists; no
+        // plugin's rules name it, and validated() keeps only rule fields, so this is the backstop)
+        $protectedFields = ['record_id', 'created_by', 'partition_id', 'updated_by', 'deleted_by'];
         foreach ($protectedFields as $field) {
             if (isset($dataWithDefaults[$field])) {
                 unset($dataWithDefaults[$field]);
@@ -174,7 +207,7 @@ abstract class MiniAppBase extends PluginBase
 
             // Only check permission if privacy value is actually changing
             if ($newPrivacyValue !== $currentPrivacyValue && ! $this->canUserChangePrivacy($existingEntity, $user)) {
-                throw new \Exception('Permission denied: only the owner or an administrator can change privacy settings');
+                throw new AccessDeniedHttpException('Permission denied: only the owner or an administrator can change privacy settings');
             }
         }
 
@@ -188,18 +221,18 @@ abstract class MiniAppBase extends PluginBase
             }
         }
 
-        // Set partition ID: use session partition (from X-Partition-ID header) first,
-        // then fall back to user's default partition
-        if (empty($dataWithDefaults['partition_id'])) {
-            $dataWithDefaults['partition_id'] = $sessionPartitionId ?? $user->partition_id;
+        // The partition a new record goes in: the server's (storedPartition()). An update keeps the
+        // record's own (partition_id is immutable, removed below).
+        if ($operation === 'create') {
+            $dataWithDefaults['partition_id'] = $this->storedPartition($user, $namedPartition);
         }
 
         // Set created_by/updated_by if not provided
         if ($operation === 'create' && empty($dataWithDefaults['created_by'])) {
-            $dataWithDefaults['created_by'] = $user->record_id;
+            $dataWithDefaults['created_by'] = $user->getRecordId();
         }
 
-        $dataWithDefaults['updated_by'] = $user->record_id;
+        $dataWithDefaults['updated_by'] = $user->getRecordId();
 
         // Set privacy field default
         if ($this->supportsPublicData && ! isset($dataWithDefaults[$this->getPrivacyField()])) {
@@ -227,16 +260,25 @@ abstract class MiniAppBase extends PluginBase
                             return 'sometimes';
                         }
                         if (is_string($r) && preg_match('/^required(\||$)/', $r)) {
-                            return preg_replace('/^required(\||$)/', 'sometimes$1', $r);
+                            return preg_replace('/^required(\||$)/', 'sometimes$1', $r) ?? $r; // null: a PCRE error
                         }
                         return $r;
                     }, $rule);
                 } elseif (is_string($rule)) {
                     // Only replace standalone 'required' at start of rule string, not 'required_with' etc.
-                    $rules[$field] = preg_replace('/^required(\||$)/', 'sometimes$1', $rule);
+                    $rules[$field] = preg_replace('/^required(\||$)/', 'sometimes$1', $rule) ?? $rule;
                 }
             }
         }
+
+        // exists: rules point into the record's partition: the new record's (set above) or, on
+        // update, the stored record's. The update path removed partition_id just above, so its
+        // exists: rules went unscoped - an update could link another tenant's record (a task's
+        // parent_task_id, a file's folder_id).
+        $rulesPartition = $operation === 'update'
+            ? $existingEntity?->partitionIdOrNull()
+            : ($dataWithDefaults['partition_id'] ?? null);
+        $rules = $this->scopeExistsRulesToPartition($rules, is_string($rulesPartition) ? $rulesPartition : null);
 
         $validator = Validator::make($dataWithDefaults, $rules);
 
@@ -249,8 +291,8 @@ abstract class MiniAppBase extends PluginBase
             throw new \Illuminate\Validation\ValidationException($validator);
         }
 
-        // Return validated data
-        $validatedData = $validator->validated();
+        // Return validated data: keyed by the rules' attribute names (validated() is typed `array`)
+        $validatedData = ArrayShape::asObject($validator->validated(), DataOrigin::Input, 'data');
 
         // Convert empty strings to null for nullable fields (except protected fields like created_by, partition_id)
         $protectedFields = ['record_id', 'created_by', 'partition_id', 'updated_by'];
@@ -273,12 +315,16 @@ abstract class MiniAppBase extends PluginBase
             return false;
         }
 
-        $ruleString = $rules[$field];
-        if (is_array($ruleString)) {
-            $ruleString = implode('|', $ruleString);
+        // a rule is a 'a|b' string or a list of strings and rule objects (implode() of an object
+        // without __toString, a closure rule, threw); only a string can say 'nullable'
+        $rule = $rules[$field];
+        foreach (is_array($rule) ? $rule : [$rule] as $part) {
+            if (is_string($part) && str_contains($part, 'nullable')) {
+                return true;
+            }
         }
 
-        return strpos($ruleString, 'nullable') !== false;
+        return false;
     }
 
     /**
@@ -319,6 +365,9 @@ abstract class MiniAppBase extends PluginBase
     /**
      * Create a new data item
      *
+     * @param  array<string, mixed>  $data  request data (validated here)
+     * @return TEntity
+     *
      * @throws \Exception
      */
     public function createDataItem(array $data, IdentityUserContract $user): BaseEntity
@@ -330,7 +379,7 @@ abstract class MiniAppBase extends PluginBase
             // Check if user has create permission
             $permissionName = $this->getPermissionName('create');
             if (! $this->checkUserPermission($user, $permissionName)) {
-                throw new \Exception('Permission denied: cannot create data');
+                throw new AccessDeniedHttpException('Permission denied: cannot create data');
             }
 
             // Create the entity
@@ -340,8 +389,8 @@ abstract class MiniAppBase extends PluginBase
             Log::info('Data item created', [
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
-                'user_id' => $user->record_id,
-                'partition_id' => $entity->partition_id,
+                'user_id' => $user->getRecordId(),
+                'partition_id' => $entity->partitionIdOrNull(),
             ]);
 
             return $entity;
@@ -349,7 +398,7 @@ abstract class MiniAppBase extends PluginBase
             Log::error('Failed to create data item', [
                 'plugin' => $this->getId(),
                 'error' => $e->getMessage(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
             throw $e;
         }
@@ -358,6 +407,7 @@ abstract class MiniAppBase extends PluginBase
     /**
      * Update a data item
      *
+     * @param  array<string, mixed>  $data
      * @throws \Exception
      */
     public function updateDataItem(BaseEntity $entity, array $data, IdentityUserContract $user): bool
@@ -365,7 +415,7 @@ abstract class MiniAppBase extends PluginBase
         try {
             // Check if user can access this entity
             if (! $this->checkDataAccess($entity, $user, 'update')) {
-                throw new \Exception('Permission denied: cannot access this data');
+                throw new AccessDeniedHttpException('Permission denied: cannot access this data');
             }
 
             // Validate data
@@ -377,7 +427,7 @@ abstract class MiniAppBase extends PluginBase
             Log::info('Data item updated', [
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
 
             return $result;
@@ -386,7 +436,7 @@ abstract class MiniAppBase extends PluginBase
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
                 'error' => $e->getMessage(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
             throw $e;
         }
@@ -402,16 +452,16 @@ abstract class MiniAppBase extends PluginBase
         try {
             // Check if user can access this entity
             if (! $this->checkDataAccess($entity, $user, 'delete')) {
-                throw new \Exception('Permission denied: cannot delete this data');
+                throw new AccessDeniedHttpException('Permission denied: cannot delete this data');
             }
 
             // deleteWithValidation uses soft delete
-            $entity->deleteWithValidation($user->record_id);
+            $entity->deleteWithValidation($user->getRecordId());
 
             Log::info('Data item deleted', [
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
 
             return true;
@@ -420,17 +470,105 @@ abstract class MiniAppBase extends PluginBase
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
                 'error' => $e->getMessage(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
             throw $e;
         }
     }
 
     /**
+     * Turn `exists:<table>,<column>` rules into exists-in-this-partition rules for tenant tables.
+     *
+     * A bare `exists:tasks,record_id` accepts a record from ANY tenant, so e.g. a task could
+     * name another partition's task as its parent_task_id. Tables without a partition_id
+     * column are left alone, and so are identity_* tables (users belong to several
+     * partitions through a pivot, not just their home partition_id).
+     *
+     * @param  array<string, string|object|list<string|object>>  $rules
+     * @return array<string, string|object|list<string|object>>
+     */
+    protected function scopeExistsRulesToPartition(array $rules, ?string $partitionId): array
+    {
+        if (! $partitionId) {
+            return $rules;
+        }
+        foreach ($rules as $field => $rule) {
+            if (! is_string($rule) && ! is_array($rule)) {
+                continue;
+            }
+            $parts = is_string($rule) ? explode('|', $rule) : $rule;
+            $changed = false;
+            foreach ($parts as $i => $part) {
+                if (! is_string($part) || ! preg_match('/^exists:([a-z0-9_]+),([a-z0-9_]+)$/', $part, $m)) {
+                    continue;
+                }
+                [, $table, $column] = $m;
+                if (str_starts_with($table, 'identity_') || ! Schema::hasColumn($table, 'partition_id')) {
+                    continue;
+                }
+                $parts[$i] = \Illuminate\Validation\Rule::exists($table, $column)->where('partition_id', $partitionId);
+                $changed = true;
+            }
+            if ($changed) {
+                $rules[$field] = $parts;
+            }
+        }
+
+        return $rules;
+    }
+
+    /**
+     * Restrict a list query to what this user may see: system users and partition admins see
+     * the whole partition; everyone else sees own + public + shared-with-them records.
+     * Plugins that override getDataQuery() must call this too (BlockNotePlugin did not, so
+     * every user's list/search returned other users' private blocknotes).
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TEntity>  $query
+     */
+    protected function applyVisibilityScope($query, IdentityUserContract $user, ?string $effectivePartitionId): void
+    {
+        if ($user->isSystemUser() || $user->isPartitionAdmin($effectivePartitionId)) {
+            return;
+        }
+
+        $modelInstance = $query->getModel();
+        $tableName = $modelInstance->getTable();
+        $morphType = $modelInstance->getMorphClass();
+
+        // Regular users can see: own records + public records + shared records
+        $query->where(function ($q) use ($user, $tableName, $morphType) {
+            // Own records
+            $q->where("{$tableName}.created_by", $user->getRecordId());
+
+            // Public records
+            if ($this->supportsPublicData) {
+                $q->orWhere("{$tableName}.".$this->getPrivacyField(), true);
+            }
+
+            // Shared records
+            $q->orWhereExists(function ($subQuery) use ($user, $tableName, $morphType) {
+                $subQuery->select(DB::raw(1))
+                    ->from('record_shares')
+                    ->whereColumn('record_shares.shareable_id', "{$tableName}.record_id")
+                    ->where('record_shares.shareable_type', $morphType)
+                    ->where('record_shares.shared_with_user_id', $user->getRecordId())
+                    ->where('record_shares.deleted', false)
+                    ->where(function ($expQ) {
+                        $expQ->whereNull('record_shares.expires_at')
+                            ->orWhere('record_shares.expires_at', '>', now());
+                    });
+            });
+        });
+    }
+
+    /**
      * Get data items for user with proper access control
      *
+     * @param  array<string, mixed>  $filters  request filters (column => value, 'search', 'folder_id', control keys)
      * @param  string|null  $partitionId  Override partition context (from X-Partition-ID header)
-     * @return \Illuminate\Database\Eloquent\Builder
+     * @return \Illuminate\Database\Eloquent\Builder<TEntity> the same (invariant) type that
+     *         applyVisibilityScope(), applySearchFilter() and applySearchTerm() take, so the query
+     *         can be passed on; every plugin declares its TEntity (`@extends MiniAppBase<Note>`)
      */
     public function getDataQuery(IdentityUserContract $user, array $filters = [], ?string $partitionId = null)
     {
@@ -441,86 +579,46 @@ abstract class MiniAppBase extends PluginBase
         $modelInstance = new $modelClass;
         $tableName = $modelInstance->getTable();
 
-        // Extract partition context from filters if provided (set by controller trait)
-        if (isset($filters['_partition_context'])) {
-            $partitionId = $filters['_partition_context'];
+        // Extract partition context from filters if provided (set by controller trait: the
+        // request's validated partition, a string)
+        if (array_key_exists('_partition_context', $filters)) {
+            $context = $filters['_partition_context'];
+            if (is_string($context) && $context !== '') {
+                $partitionId = $context;
+            }
             unset($filters['_partition_context']); // Remove from filters so it's not applied as a where clause
         }
 
-        // Use the provided partition ID (from request context) or fall back to user's partition
-        $effectivePartitionId = $partitionId ?? $user->partition_id;
+        // The partition the user works in: the one the caller names (the controller trait's
+        // request context), else the request's validated partition (a system user's selected one;
+        // for anyone else their home), else the user's home partition (console, queue)
+        $effectivePartitionId = $partitionId ?? \NewSolari\Core\Http\PartitionContext::validated(request()) ?? $user->getPartitionId();
 
-        // Apply partition filter (system admins bypass partition filtering)
-        if (!$user->is_system_user) {
-            $query->where('partition_id', $effectivePartitionId);
+        // Only that partition's records, for everyone. System users were not filtered (and
+        // PartitionScope skipped them too), so their lists, searches and exports spanned every
+        // partition; cross-partition visibility is explicit administration's alone (identity's
+        // `partition.all` routes). No partition at all: nothing.
+        if ($effectivePartitionId === null || $effectivePartitionId === '') {
+            $query->whereRaw('1 = 0');
+        } else {
+            $query->where("{$tableName}.partition_id", $effectivePartitionId);
         }
 
         // Apply access control based on user permissions
-        if (! $user->is_system_user && ! $user->isPartitionAdmin($effectivePartitionId)) {
-            // Get the morph class for share lookup
-            $morphType = $modelInstance->getMorphClass();
-
-            // Regular users can see: own records + public records + shared records
-            $query->where(function ($q) use ($user, $tableName, $morphType) {
-                // Own records
-                $q->where('created_by', $user->record_id);
-
-                // Public records
-                if ($this->supportsPublicData) {
-                    $q->orWhere($this->getPrivacyField(), true);
-                }
-
-                // Shared records
-                $q->orWhereExists(function ($subQuery) use ($user, $tableName, $morphType) {
-                    $subQuery->select(DB::raw(1))
-                        ->from('record_shares')
-                        ->whereColumn('record_shares.shareable_id', "{$tableName}.record_id")
-                        ->where('record_shares.shareable_type', $morphType)
-                        ->where('record_shares.shared_with_user_id', $user->record_id)
-                        ->where('record_shares.deleted', false)
-                        ->where(function ($expQ) {
-                            $expQ->whereNull('record_shares.expires_at')
-                                ->orWhere('record_shares.expires_at', '>', now());
-                        });
-                });
-            });
-        }
+        $this->applyVisibilityScope($query, $user, $effectivePartitionId);
 
         // Handle folder_id filter via relationship query
         if (isset($filters['folder_id']) && ! empty($filters['folder_id'])) {
             $folderId = $filters['folder_id'];
             unset($filters['folder_id']);
 
-            // Security: Verify user has access to this folder before filtering
-            $folderQuery = Folder::where('record_id', $folderId);
-            if (!$user->is_system_user) {
-                $folderQuery->where('partition_id', $effectivePartitionId);
-            }
-            $folder = $folderQuery->first();
-
-            if (! $folder) {
-                // Folder doesn't exist or is in a different partition - return empty results
-                Log::debug('Folder filter denied: folder not found or wrong partition', [
+            // Security: the folder must exist in the partition and be readable (owner, admin,
+            // public, shared), read from the folders table (canReadFolderRow(): this service
+            // may not install the folders package)
+            if (! is_string($folderId) || ! $this->canReadFolderRow($folderId, $user, $effectivePartitionId)) {
+                Log::debug('Folder filter denied: folder not found, wrong partition or access denied', [
                     'folder_id' => $folderId,
-                    'partition_id' => $effectivePartitionId,
-                    'user_id' => $user->record_id,
-                ]);
-                $query->whereRaw('1 = 0');
-
-                return $query;
-            }
-
-            // Check if user can access this folder (public, owned by user, admin, or shared)
-            $canAccessFolder = $user->is_system_user
-                || $user->isPartitionAdmin($effectivePartitionId)
-                || $folder->created_by === $user->record_id
-                || $folder->is_public
-                || (method_exists($folder, 'userHasShareAccess') && $folder->userHasShareAccess($user, 'view'));
-
-            if (! $canAccessFolder) {
-                Log::debug('Folder filter denied: access denied', [
-                    'folder_id' => $folderId,
-                    'user_id' => $user->record_id,
+                    'user_id' => $user->getRecordId(),
                 ]);
                 $query->whereRaw('1 = 0');
 
@@ -543,28 +641,23 @@ abstract class MiniAppBase extends PluginBase
             // Relationships can be stored in either direction, so check both
             // Support both singular ('folder', 'note') and plural ('folders', 'notes') forms
             $relatedIds = EntityRelationship::where('partition_id', $effectivePartitionId)
-                ->where(function ($q) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                ->where(function (\Illuminate\Database\Eloquent\Builder $q) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                    $types = array_values(array_filter([$entityTypePlural, $entityTypeSingular]));
                     // Folder is the source, entity is the target
-                    $q->where(function ($sub) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                    $q->where(function (\Illuminate\Database\Eloquent\Builder $sub) use ($folderId, $types) {
                         $sub->where('source_id', $folderId)
                             ->whereIn('source_type', ['folder', 'folders'])
-                            ->where(function ($typeQ) use ($entityTypePlural, $entityTypeSingular) {
-                                $types = array_filter([$entityTypePlural, $entityTypeSingular]);
-                                $typeQ->whereIn('target_type', $types);
-                            });
+                            ->whereIn('target_type', $types);
                     })
                     // Or entity is the source, folder is the target
-                    ->orWhere(function ($sub) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                    ->orWhere(function (\Illuminate\Database\Eloquent\Builder $sub) use ($folderId, $types) {
                         $sub->where('target_id', $folderId)
                             ->whereIn('target_type', ['folder', 'folders'])
-                            ->where(function ($typeQ) use ($entityTypePlural, $entityTypeSingular) {
-                                $types = array_filter([$entityTypePlural, $entityTypeSingular]);
-                                $typeQ->whereIn('source_type', $types);
-                            });
+                            ->whereIn('source_type', $types);
                     });
                 })
                 ->get()
-                ->map(function ($rel) use ($entityTypePlural, $entityTypeSingular) {
+                ->map(function (EntityRelationship $rel) use ($entityTypePlural, $entityTypeSingular) {
                     // Return the entity ID (not the folder ID)
                     // Check both singular and plural forms
                     $isEntitySource = $rel->source_type === $entityTypePlural
@@ -573,7 +666,7 @@ abstract class MiniAppBase extends PluginBase
                 })
                 ->unique()
                 ->values()
-                ->toArray();
+                ->all();
 
             // Filter to only include items with folder relationship
             $query->whereIn('record_id', $relatedIds);
@@ -581,8 +674,9 @@ abstract class MiniAppBase extends PluginBase
 
         // Extract and apply export limit if set (for DoS prevention)
         $exportLimit = null;
-        if (isset($filters['_export_limit'])) {
-            $exportLimit = (int) $filters['_export_limit'];
+        if (array_key_exists('_export_limit', $filters)) {
+            // set by the controller trait's export (ApiConstants::EXPORT_MAX_ROWS), an int
+            $exportLimit = is_int($filters['_export_limit']) ? $filters['_export_limit'] : null;
             unset($filters['_export_limit']);
         }
 
@@ -593,16 +687,17 @@ abstract class MiniAppBase extends PluginBase
         // - If 'exclude_meta_app' is false, show all items including meta-app created ones
         // - If neither flag is provided, check the partition app setting
         // Note: Only apply if the table has the source_plugin column
+        // The two flags come from the query string ("true"/"false"/"1"/"0"): `(bool) "false"` and a
+        // truthiness test made `?exclude_meta_app=false` exclude and `?include_all_sources=false`
+        // include. A value that is not a boolean is a 422.
         $hasSourcePluginFilter = isset($filters['source_plugin']);
-        $includeAllSources = isset($filters['include_all_sources']) && $filters['include_all_sources'];
+        $includeAllSources = self::booleanFilter($filters, 'include_all_sources') ?? false;
 
         // Determine exclude_meta_app value: request > partition setting > default (false)
-        if (isset($filters['exclude_meta_app'])) {
-            $excludeMetaApp = (bool) $filters['exclude_meta_app'];
-        } else {
-            // Check partition setting for this app (use effective partition, not user's default)
-            $excludeMetaApp = $this->getPartitionExcludeMetaAppSetting($effectivePartitionId);
-        }
+        $excludeMetaApp = self::booleanFilter($filters, 'exclude_meta_app')
+            // Check partition setting for this app (use effective partition, not user's default;
+            // no partition: no setting)
+            ?? ($effectivePartitionId !== null && $this->getPartitionExcludeMetaAppSetting($effectivePartitionId));
         unset($filters['include_all_sources']); // Remove from filters
         unset($filters['exclude_meta_app']); // Remove from filters - it's a control flag, not a column
 
@@ -612,13 +707,39 @@ abstract class MiniAppBase extends PluginBase
             $query->whereNull('source_plugin');
         }
 
-        // Apply additional filters
+        // Apply additional filters: only real columns of this table, scalar values. Every
+        // query-string key reaches this loop, and where() on an unknown column (a typo, a
+        // cache-buster, `?foo=1`) or with an array value made the whole list/export a 500.
+        // A column the model hides from its JSON ($hidden: a note's encryption_key, a file's
+        // storage_path) is not a filter either: `?encryption_key=<guess>` narrowed the list to
+        // the records whose hidden value matched, an oracle for every record the caller can
+        // list. It is ignored like a column the table does not have (HiddenColumnFilterTest).
+        $columns = array_diff_key(
+            self::$columnCache[$tableName] ??= array_flip(Schema::getColumnListing($tableName)),
+            array_flip($modelInstance->getHidden()),
+        );
+        $casts = $modelInstance->getCasts();
         foreach ($filters as $field => $value) {
+            if (! is_scalar($value)) {
+                continue;
+            }
             if ($field === 'search') {
                 // Handle search across multiple fields
-                $this->applySearchFilter($query, $value);
-            } else {
-                $query->where($field, $value);
+                $this->applySearchFilter($query, (string) $value);
+            } elseif (isset($columns[$field])) {
+                // A boolean column is compared with a boolean: the query string's `?is_public=true`
+                // compared as the text 'true', which MySQL converts to 0 - the list returned the
+                // PRIVATE records (SQLite matched nothing). A value that is not a boolean matches
+                // nothing.
+                if (in_array($casts[$field] ?? null, ['bool', 'boolean'], true)) {
+                    $value = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+                    if ($value === null) {
+                        $query->whereRaw('1 = 0');
+
+                        continue;
+                    }
+                }
+                $query->where("{$tableName}.{$field}", $value);
             }
         }
 
@@ -631,14 +752,49 @@ abstract class MiniAppBase extends PluginBase
     }
 
     /**
+     * A boolean control flag of the list filters (the query string's "true"/"false"/"1"/"0", or a
+     * bool a caller passed), null when absent or null.
+     *
+     * @param  array<string, mixed>  $filters
+     *
+     * @throws \Illuminate\Validation\ValidationException a 422 when it is not a boolean
+     */
+    private static function booleanFilter(array $filters, string $name): ?bool
+    {
+        $value = $filters[$name] ?? null;
+        if ($value === null || is_bool($value)) {
+            return $value;
+        }
+        $flag = is_scalar($value) ? filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) : null;
+        if ($flag === null) {
+            throw \Illuminate\Validation\ValidationException::withMessages([$name => "The {$name} filter must be true or false."]);
+        }
+
+        return $flag;
+    }
+
+    /**
      * Apply search filter to query
      *
-     * @param  \Illuminate\Database\Eloquent\Builder  $query
+     * @param  \Illuminate\Database\Eloquent\Builder<TEntity>  $query
      */
     protected function applySearchFilter($query, string $searchTerm): void
     {
         // This should be overridden by specific mini-apps
         // to search relevant fields
+    }
+
+    /**
+     * applySearchFilter() for callers outside the plugin (MiniAppControllerTrait::searchWithPlugin).
+     * applySearchFilter() is protected here and most plugins override it as public, so the
+     * controller called it directly: an Error ("Call to protected method") for a plugin that
+     * keeps the protected one. This is the public way in, whatever the plugin's visibility.
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TEntity>  $query
+     */
+    public function applySearchTerm($query, string $searchTerm): void
+    {
+        $this->applySearchFilter($query, $searchTerm);
     }
 
     /**
@@ -652,11 +808,13 @@ abstract class MiniAppBase extends PluginBase
      */
     protected function escapeLikePattern(string $searchTerm): string
     {
-        return str_replace(['%', '_'], ['\%', '\_'], $searchTerm);
+        return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $searchTerm);
     }
 
     /**
      * Get count of data items accessible to user
+     *
+     * @param  array<string, mixed>  $filters
      */
     public function getDataCount(IdentityUserContract $user, array $filters = []): int
     {

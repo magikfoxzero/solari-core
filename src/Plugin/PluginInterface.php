@@ -26,16 +26,22 @@ interface PluginInterface
 
     /**
      * Get plugin dependencies
+     *
+     * @return list<string>
      */
     public function getDependencies(): array;
 
     /**
      * Get required permissions
+     *
+     * @return list<string>
      */
     public function getPermissions(): array;
 
     /**
      * Get plugin routes
+     *
+     * @return list<string>
      */
     public function getRoutes(): array;
 
@@ -51,6 +57,8 @@ interface PluginInterface
 
     /**
      * Get plugin configuration
+     *
+     * @return array<string, mixed>
      */
     public function getConfig(): array;
 }

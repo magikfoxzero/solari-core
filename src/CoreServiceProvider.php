@@ -2,13 +2,13 @@
 
 namespace NewSolari\Core;
 
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\ServiceProvider;
 use NewSolari\Core\Module\Contracts\ServiceBusInterface;
 use NewSolari\Core\Module\ModuleRegistry;
 use NewSolari\Core\Module\ServiceBus\InProcessServiceBus;
 use NewSolari\Core\Services\EntityTypeRegistryService;
 use NewSolari\Core\Services\PluginRegistry;
-use NewSolari\Core\Services\RelationshipMigrationService;
 use NewSolari\Core\Services\RelationshipService;
 use NewSolari\Core\Services\RelationshipTypeRegistryService;
 use NewSolari\Core\Services\ShareableTypeRegistry;
@@ -21,6 +21,13 @@ class CoreServiceProvider extends ServiceProvider
         foreach ($configs as $config) {
             $this->mergeConfigFrom(__DIR__ . '/../config/' . $config . '.php', $config);
         }
+
+        self::defineSharedCacheStore();
+        self::disableServedDisks();
+
+        // Every app's `throttle` middleware (named limiters, throttle:N,M) counts atomically
+        // before it decides: see Security\AtomicThrottleRequests (verification/smt m6).
+        $this->app->bind(\Illuminate\Routing\Middleware\ThrottleRequests::class, Security\AtomicThrottleRequests::class);
 
         $this->app->singleton(ServiceBusInterface::class, InProcessServiceBus::class);
         $this->app->singleton(ModuleRegistry::class);
@@ -49,32 +56,115 @@ class CoreServiceProvider extends ServiceProvider
             return new RelationshipTypeRegistryService;
         });
 
-        $this->app->singleton(RelationshipService::class, function ($app) {
+        $this->app->singleton(RelationshipService::class, function (\Illuminate\Contracts\Foundation\Application $app) {
             return new RelationshipService(
                 $app->make(EntityTypeRegistryService::class),
                 $app->make(RelationshipTypeRegistryService::class)
             );
         });
 
-        $this->app->singleton(RelationshipMigrationService::class, function ($app) {
-            return new RelationshipMigrationService(
-                $app->make(RelationshipService::class)
-            );
-        });
-
         // App\Services\* aliases removed — stubs deleted, all code uses NewSolari\Core\Services\* directly
+    }
+
+    /**
+     * Define the 'solari-shared' cache store: the app's default store with one fixed key prefix,
+     * identical in every app, for state other apps must see (token revocation — see
+     * Security\TokenRevocation). Each app's own default store keeps its per-app CACHE_PREFIX.
+     * An app that defines the store itself in config/cache.php keeps its definition.
+     */
+    public static function defineSharedCacheStore(): void
+    {
+        $name = Security\TokenRevocation::STORE;
+        if (config("cache.stores.$name")) {
+            return;
+        }
+
+        $default = Config::string('cache.default', 'array');
+        $base = Config::array("cache.stores.$default", ['driver' => 'array']);
+
+        // On Redis, use a database of its own (security.shared_cache_redis_db, default 2): every
+        // app's `cache:clear` is a FLUSHDB of the cache database, and deploys run it per app, so
+        // revocations kept there would be wiped on every deploy. Same connection settings and
+        // REDIS_PREFIX as the app's cache connection, so all apps address the same keys.
+        if (($base['driver'] ?? null) === 'redis') {
+            $connection = $base['connection'] ?? 'cache';
+            $connection = is_string($connection) && $connection !== '' ? $connection : 'cache';
+            $redis = config("database.redis.$connection");
+            if (is_array($redis)) {
+                // a database number: an int or its digits (env); anything else is our
+                // misconfiguration, refused here rather than sent to Redis as the database
+                $sharedDb = config('security.shared_cache_redis_db', 2);
+                if (! is_int($sharedDb) && ! (is_string($sharedDb) && ctype_digit($sharedDb))) {
+                    throw new \LogicException('security.shared_cache_redis_db must be a Redis database number');
+                }
+                config(["database.redis.$name" => array_merge($redis, [
+                    'database' => (string) $sharedDb,
+                ])]);
+                $base['connection'] = $name;
+                $base['lock_connection'] = $name;
+            }
+        }
+
+        config(["cache.stores.$name" => array_merge($base, ['prefix' => Security\TokenRevocation::STORE_PREFIX])]);
+    }
+
+    /**
+     * No app serves a disk through Laravel's /storage/{path} routes. An app without its own
+     * config/filesystems.php runs on the framework default, whose local disk has 'serve' => true:
+     * 33 module services (notes, chat, identity, …) registered GET and PUT /storage/{path}
+     * (storage.local, storage.local.upload) for their private disk (found 2026-11-29). Nothing
+     * hands out temporary URLs for a local disk — files are served by /api/files/{id}/download,
+     * which checks access on every request — so the routes were only surface. Runs in register():
+     * FilesystemServiceProvider reads 'serve' when it boots.
+     */
+    public static function disableServedDisks(): void
+    {
+        foreach ((array) config('filesystems.disks', []) as $disk => $settings) {
+            if (is_array($settings) && ! empty($settings['serve'])) {
+                config(["filesystems.disks.$disk.serve" => false]);
+            }
+        }
     }
 
     public function boot(): void
     {
         // Register service token middleware alias for service-to-service auth
         // Available to all modules that need service-to-service endpoints
-        $this->app['router']->aliasMiddleware(
+        $this->app->make(\Illuminate\Routing\Router::class)->aliasMiddleware(
             'service.token',
             \NewSolari\Core\Security\VerifyServiceToken::class
         );
 
+        // The routes on which a system user's queries span every partition (explicit
+        // administration; everywhere else they work in one partition): every app that loads
+        // identity's routes needs the alias, so core registers it
+        $this->app->make(\Illuminate\Routing\Router::class)->aliasMiddleware(
+            \NewSolari\Core\Security\AllPartitionsForSystemUsers::ALIAS,
+            \NewSolari\Core\Security\AllPartitionsForSystemUsers::class
+        );
+        // ... and the routes of the modules whose data is the user's own, in their home partition,
+        // on which a system user works in their home partition (bottles, notifications, friends,
+        // private messages)
+        $this->app->make(\Illuminate\Routing\Router::class)->aliasMiddleware(
+            \NewSolari\Core\Security\HomePartitionForSystemUsers::ALIAS,
+            \NewSolari\Core\Security\HomePartitionForSystemUsers::class
+        );
+
         $this->validateIdentityBindings();
+
+        // Every app's HTTP exceptions on API requests render in the app's response shape
+        // ({value: false, result, code}): see Http\ApiExceptionRenderer. No app's
+        // bootstrap/app.php registers a renderer of its own (withExceptions() is empty). Every
+        // app's handler is the framework's (Application::configure() binds it).
+        $this->app->make(\Illuminate\Contracts\Debug\ExceptionHandler::class)
+            ->renderable(fn (\Throwable $e, \Illuminate\Http\Request $request) => Http\ApiExceptionRenderer::render($e, $request));
+
+        // Every validator of every app refuses, under `date`, a date MySQL cannot store (past
+        // 9999-12-31): it passed validation and failed at the INSERT, a 500 instead of a 422.
+        // (the arguments Factory::resolve() calls a resolver with)
+        $this->app->make(\Illuminate\Validation\Factory::class)->resolver(
+            fn (\Illuminate\Contracts\Translation\Translator $translator, array $data, array $rules, array $messages, array $attributes) => new \NewSolari\Core\Validation\StorableDateValidator($translator, $data, $rules, $messages, $attributes)
+        );
 
         $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
 

@@ -4,6 +4,8 @@ namespace NewSolari\Core\Security;
 
 use Closure;
 use Illuminate\Http\Request;
+use NewSolari\Core\Contracts\IdentityUserContract;
+use NewSolari\Core\Http\PartitionContext;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -22,6 +24,7 @@ class CheckPermission
     /**
      * Handle an incoming request.
      *
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      * @param  string  $permission  The required permission (e.g., 'users.read', 'notes.create')
      */
     public function handle(Request $request, Closure $next, string $permission): Response
@@ -31,7 +34,7 @@ class CheckPermission
         // not from user-controllable input like POST body or query params.
         $user = $request->attributes->get('authenticated_user');
 
-        if (!$user) {
+        if (! $user instanceof IdentityUserContract) {
             return response()->json([
                 'value' => false,
                 'result' => 'Unauthorized',
@@ -40,14 +43,13 @@ class CheckPermission
         }
 
         // Tier 1: System admins bypass all permission checks
-        if ($user->is_system_user) {
+        if ($user->isSystemUser()) {
             return $next($request);
         }
 
-        // Get partition ID from request attributes (set by AuthenticationMiddleware) or header
-        // Note: Use $request->attributes->get() to get middleware-set values, not $request->get()
-        // which would include POST body parameters that could be manipulated
-        $partitionId = $request->attributes->get('partition_id');
+        // The validated partition from request attributes (set by AuthenticationMiddleware), never
+        // $request->get(), which would include POST body parameters that could be manipulated
+        $partitionId = PartitionContext::validated($request);
 
         // Tier 2: Partition admins bypass in their partition
         if ($partitionId && $user->isPartitionAdmin($partitionId)) {

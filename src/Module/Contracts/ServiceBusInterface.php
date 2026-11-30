@@ -16,8 +16,17 @@ namespace NewSolari\Core\Module\Contracts;
  */
 interface ServiceBusInterface
 {
+    /**
+     * @param  array<array-key, mixed>  $params  the method's arguments, positional or named (spread)
+     */
     public function call(string $address, array $params = []): mixed;
+    /**
+     * @param  array<array-key, mixed>  $payload  the listeners' arguments (event()'s payload)
+     */
     public function emit(string $event, array $payload = []): void;
+    /**
+     * @param  array<array-key, mixed>  $params  the method's arguments, positional or named (spread)
+     */
     public function queue(string $address, array $params = []): void;
     public function isAvailable(string $moduleId): bool;
 }

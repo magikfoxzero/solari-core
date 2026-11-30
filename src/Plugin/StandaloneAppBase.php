@@ -3,8 +3,12 @@
 namespace NewSolari\Core\Plugin;
 
 use NewSolari\Core\Contracts\IdentityUserContract;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\DataOrigin;
+use NewSolari\Core\Support\MalformedDataException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 abstract class StandaloneAppBase extends PluginBase
 {
@@ -19,16 +23,23 @@ abstract class StandaloneAppBase extends PluginBase
 
     /**
      * Get standalone app configuration
+     *
+     * @return array<string, mixed>
      */
     abstract public function getAppConfig(): array;
 
     /**
      * Handle app request
+     *
+     * @param  array<string, mixed>  $requestData
+     * @return array<string, mixed>
      */
     abstract public function handleRequest(IdentityUserContract $user, array $requestData): array;
 
     /**
      * Get frontend configuration
+     *
+     * @return array<string, mixed>
      */
     public function getFrontendConfig(IdentityUserContract $user): array
     {
@@ -46,14 +57,21 @@ abstract class StandaloneAppBase extends PluginBase
 
     /**
      * Get user-specific configuration
+     *
+     * @return array<string, mixed>
      */
     protected function getUserConfig(IdentityUserContract $user): array
     {
-        $cacheKey = 'standalone_app_'.$this->getId().'_user_'.$user->record_id.'_config';
+        $cacheKey = 'standalone_app_'.$this->getId().'_user_'.$user->getRecordId().'_config';
 
-        // Try to get from cache
-        if (Cache::has($cacheKey)) {
-            return Cache::get($cacheKey);
+        // Try to get from cache: a settings map; any other value (another release's) is a miss
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached)) {
+            try {
+                return ArrayShape::asObject($cached, DataOrigin::Internal, $cacheKey);
+            } catch (MalformedDataException) {
+                // rebuilt below
+            }
         }
 
         // Get default user config
@@ -67,31 +85,46 @@ abstract class StandaloneAppBase extends PluginBase
 
     /**
      * Get default user configuration
+     *
+     * @return array{user_id: string, partition_id: string|null, username: string, is_admin: bool}
      */
     protected function getDefaultUserConfig(IdentityUserContract $user): array
     {
         return [
-            'user_id' => $user->record_id,
-            'partition_id' => $user->partition_id,
-            'username' => $user->username,
-            'is_admin' => $user->is_system_user || $user->isPartitionAdmin($user->partition_id),
+            'user_id' => $user->getRecordId(),
+            'partition_id' => $user->getPartitionId(),
+            'username' => $user->getUsername(),
+            'is_admin' => $user->isSystemUser() || $user->isPartitionAdmin($user->getPartitionId()),
         ];
     }
 
     /**
      * Apply permission-based configuration
+     *
+     * @param  array<string, mixed>  $config
+     * @return array<string, mixed>
      */
     protected function applyPermissionConfig(array $config, IdentityUserContract $user): array
     {
         $permissions = $this->getPermissions();
 
+        // permissions: permission => granted. permission_settings: permission => a settings map,
+        // merged into the config for each of the plugin's permissions (as before, whether or not
+        // the user holds it); a value that is not a map is skipped, and only named settings merge
+        $granted = is_array($config['permissions'] ?? null) ? $config['permissions'] : [];
+        $settings = is_array($config['permission_settings'] ?? null) ? $config['permission_settings'] : [];
         foreach ($permissions as $permission) {
-            $hasPermission = $user->hasPermission($permission);
-            $config['permissions'][$permission] = $hasPermission;
+            $granted[$permission] = $user->hasPermission($permission);
+            $config['permissions'] = $granted;
 
             // Apply permission-based settings
-            if (isset($config['permission_settings'][$permission])) {
-                $config = array_merge($config, $config['permission_settings'][$permission]);
+            $extra = $settings[$permission] ?? null;
+            if (is_array($extra)) {
+                foreach ($extra as $key => $value) {
+                    if (is_string($key)) {
+                        $config[$key] = $value;
+                    }
+                }
             }
         }
 
@@ -101,6 +134,8 @@ abstract class StandaloneAppBase extends PluginBase
     /**
      * Handle API request with authentication and permission checking
      *
+     * @param  array<string, mixed>  $data
+     * @return array{success: true, data: array<string, mixed>}|array{success: false, error: string}
      * @throws \Exception
      */
     public function handleApiRequest(IdentityUserContract $user, string $action, array $data): array
@@ -116,14 +151,14 @@ abstract class StandaloneAppBase extends PluginBase
             // Handle the request
             $result = $this->handleRequest($user, array_merge($data, [
                 'action' => $action,
-                'user_id' => $user->record_id,
-                'partition_id' => $user->partition_id,
+                'user_id' => $user->getRecordId(),
+                'partition_id' => $user->getPartitionId(),
             ]));
 
             Log::info('Standalone app request handled', [
                 'app' => $this->getId(),
                 'action' => $action,
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
                 'success' => true,
             ]);
 
@@ -136,7 +171,7 @@ abstract class StandaloneAppBase extends PluginBase
             Log::error('Standalone app request failed', [
                 'app' => $this->getId(),
                 'action' => $action,
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
                 'error' => $e->getMessage(),
             ]);
 
@@ -159,6 +194,8 @@ abstract class StandaloneAppBase extends PluginBase
 
     /**
      * Get action to permission mapping
+     *
+     * @return array<string, string>
      */
     protected function getActionPermissionMap(): array
     {
@@ -166,8 +203,9 @@ abstract class StandaloneAppBase extends PluginBase
         $permissionMap = [];
 
         foreach ($permissions as $permission) {
-            // Convert permission to action (e.g., "app.manage" -> "manage")
-            $action = str_after($permission, '.');
+            // Convert permission to action (e.g., "app.manage" -> "manage"). Was str_after(),
+            // a helper removed in Laravel 6: any call here was a fatal "undefined function".
+            $action = Str::after($permission, '.');
             $permissionMap[$action] = $permission;
         }
 
@@ -198,9 +236,14 @@ abstract class StandaloneAppBase extends PluginBase
     }
 
     /**
-     * Clear standalone app cache
+     * Forget one getCachedData() entry.
+     *
+     * Was clearCache(string $cacheKey): a protected override of the public, parameterless
+     * PluginBase::clearCache(), which PHP refuses when it links the class (fatal "Access level
+     * ... must be public"), so no subclass of StandaloneAppBase could be loaded at all.
+     * PluginBase::clearCache() (the plugin-config cache) is now inherited unchanged.
      */
-    protected function clearCache(string $cacheKey): void
+    protected function clearCachedData(string $cacheKey): void
     {
         $fullCacheKey = 'standalone_'.$this->getId().'_'.$cacheKey;
         Cache::forget($fullCacheKey);
@@ -211,17 +254,17 @@ abstract class StandaloneAppBase extends PluginBase
      */
     public function clearAllCache(): void
     {
-        $cachePattern = 'standalone_'.$this->getId().'_*';
-
         // This would require a more sophisticated cache clearing mechanism
         // For now, we'll just clear the main cache keys we know about
-        $this->clearCache('config');
-        $this->clearCache('user_config');
-        $this->clearCache('data');
+        $this->clearCachedData('config');
+        $this->clearCachedData('user_config');
+        $this->clearCachedData('data');
     }
 
     /**
      * Get external service configuration
+     *
+     * @return array<string, mixed>
      */
     protected function getExternalServiceConfig(): array
     {
@@ -231,6 +274,9 @@ abstract class StandaloneAppBase extends PluginBase
 
     /**
      * Handle external service request
+     *
+     * @param  array<string, mixed>  $requestData
+     * @return array<string, mixed>
      */
     protected function handleExternalServiceRequest(string $service, array $requestData): array
     {
@@ -243,6 +289,8 @@ abstract class StandaloneAppBase extends PluginBase
 
     /**
      * Get app health status
+     *
+     * @return array{status: string, app_id: string, app_name: string, version: string, timestamp: string}
      */
     public function getHealthStatus(): array
     {
@@ -257,6 +305,8 @@ abstract class StandaloneAppBase extends PluginBase
 
     /**
      * Get app metrics
+     *
+     * @return array{app_id: string, requests_handled: int, cache_hits: int, errors: int}
      */
     public function getMetrics(): array
     {

@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\Model;
  */
 class NotCircularReference implements ValidationRule
 {
+    /** @var class-string<Model> */
     protected string $modelClass;
 
     protected string $parentColumn;
@@ -27,7 +28,7 @@ class NotCircularReference implements ValidationRule
     /**
      * Create a new rule instance.
      *
-     * @param  string  $modelClass  The Eloquent model class (e.g., Task::class)
+     * @param  class-string<Model>  $modelClass  The Eloquent model class (e.g., Task::class)
      * @param  string  $parentColumn  The column name for the parent reference (e.g., 'parent_task_id')
      * @param  string|null  $entityId  The ID of the entity being updated (null for create)
      * @param  string|null  $partitionId  The partition ID to scope the query
@@ -54,6 +55,14 @@ class NotCircularReference implements ValidationRule
     {
         // Null parent is always valid (no cycle possible)
         if ($value === null || $value === '') {
+            return;
+        }
+
+        // a parent is named by its record id; anything else is the client's error (it was a
+        // TypeError in wouldCreateCycle(string), a 500)
+        if (! is_string($value)) {
+            $fail('The :attribute must be a record id.');
+
             return;
         }
 
@@ -100,7 +109,7 @@ class NotCircularReference implements ValidationRule
             $visited[$currentId] = true;
 
             // Find the parent of the current node
-            $query = $this->modelClass::where('record_id', $currentId);
+            $query = $this->modelClass::query()->where('record_id', $currentId);
 
             // Scope by partition if provided
             if ($this->partitionId !== null) {
@@ -114,8 +123,9 @@ class NotCircularReference implements ValidationRule
                 return false;
             }
 
-            // Move up to the next parent
-            $currentId = $entity->{$this->parentColumn};
+            // Move up to the next parent (a record id; null or '' is the root)
+            $parentId = $entity->getAttribute($this->parentColumn);
+            $currentId = is_string($parentId) && $parentId !== '' ? $parentId : null;
             $depth++;
         }
 

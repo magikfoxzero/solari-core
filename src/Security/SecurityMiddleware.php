@@ -4,6 +4,7 @@ namespace NewSolari\Core\Security;
 
 use Closure;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -24,12 +25,16 @@ class SecurityMiddleware
      * IP Whitelist (if set, only these IPs are allowed)
      * Empty array = whitelist disabled
      * Loaded from config/security.php or SECURITY_IP_WHITELIST env var
+     *
+     * @var array<string>
      */
     protected array $ipWhitelist;
 
     /**
      * IP Blacklist (these IPs are always denied)
      * Loaded from config/security.php or SECURITY_IP_BLACKLIST env var
+     *
+     * @var array<string>
      */
     protected array $ipBlacklist;
 
@@ -37,20 +42,18 @@ class SecurityMiddleware
      * Fields that should allow some HTML (with sanitization)
      * All other fields will have HTML completely stripped
      * Loaded from config/security.php
+     *
+     * @var list<string>
      */
     protected array $richTextFields;
 
     /**
      * Allowed HTML tags for rich text fields
      * Loaded from config/security.php
+     *
+     * @var list<string>
      */
     protected array $allowedTags;
-
-    /**
-     * Allowed attributes for HTML tags
-     * Loaded from config/security.php
-     */
-    protected array $allowedAttributes;
 
     /**
      * Maximum allowed request body size
@@ -61,20 +64,18 @@ class SecurityMiddleware
     /**
      * Routes that should allow enhanced HTML (with images, etc.)
      * Loaded from config/security.php
+     *
+     * @var list<string>
      */
     protected array $enhancedRichTextRoutes;
 
     /**
      * Enhanced allowed tags for specific routes
      * Loaded from config/security.php
+     *
+     * @var list<string>
      */
     protected array $enhancedAllowedTags;
-
-    /**
-     * Enhanced allowed attributes for specific routes
-     * Loaded from config/security.php
-     */
-    protected array $enhancedAllowedAttributes;
 
     /**
      * Whether the current request is for an enhanced rich text route
@@ -82,9 +83,33 @@ class SecurityMiddleware
     protected bool $isEnhancedRoute = false;
 
     /**
+     * Fields stored exactly as sent, no sanitization (config security.raw_fields): text that is
+     * data rather than markup, such as LLM prompt templates whose <answer>-style tags must survive.
+     * A plain name is a top-level field; a nested one is a dotted path ('*' = one segment).
+     *
+     * @var list<string>
+     */
+    protected array $rawFields;
+
+    /**
+     * Path prefixes whose requests are not sanitized at all (config security.raw_routes): the
+     * service-token-only AI endpoints, whose payloads are LLM input from other services.
+     *
+     * @var list<string>
+     */
+    protected array $rawRoutes;
+
+    /**
+     * Top-level secrets are never sanitized, whatever the config says: sanitizing a password
+     * changes what gets hashed (it used to turn 'a<b>c&d' into 'ac&amp;d', so 'ac&d' logged in
+     * too). Nested keys are sanitized whatever their name — see isRawField().
+     */
+    // D: '$' is the end of the key, not also "before a final newline" ("x_password\n" is no secret)
+    private const SECRET_FIELD = '/(^|_)(password|passphrase|secret)(_confirmation)?$/iD';
+
+    /**
      * Cached HTMLPurifier instances (lazily initialized)
      */
-    protected ?\HTMLPurifier $plainTextPurifier = null;
     protected ?\HTMLPurifier $richTextPurifier = null;
     protected ?\HTMLPurifier $enhancedRichTextPurifier = null;
 
@@ -94,18 +119,28 @@ class SecurityMiddleware
      */
     public function __construct()
     {
-        // Load from config with fallbacks to default values
-        $this->ipWhitelist = config('security.ip_whitelist', []);
-        $this->ipBlacklist = config('security.ip_blacklist', []);
-        $this->richTextFields = config('security.rich_text_fields', ['notes', 'description', 'content', 'body']);
-        $this->allowedTags = config('security.allowed_tags', ['p', 'br', 'strong', 'em', 'u', 'ul', 'ol', 'li', 'a']);
-        $this->allowedAttributes = config('security.allowed_attributes', ['a' => ['href', 'title']]);
-        $this->maxRequestSize = (int) config('security.max_request_size', 2147483648);
+        // Load from config with fallbacks to default values (lists of strings; anything else is a
+        // misconfiguration: InvalidArgumentException, a logged 500)
+        $this->ipWhitelist = self::stringList('security.ip_whitelist', Config::array('security.ip_whitelist', []));
+        $this->ipBlacklist = self::stringList('security.ip_blacklist', Config::array('security.ip_blacklist', []));
+        $this->richTextFields = self::stringList('security.rich_text_fields', Config::array('security.rich_text_fields', ['notes', 'description', 'content', 'body']));
+        $this->allowedTags = self::stringList('security.allowed_tags', Config::array('security.allowed_tags', ['p', 'br', 'strong', 'em', 'u', 'ul', 'ol', 'li', 'a']));
+        // Every app's config/security.php casts env('SECURITY_MAX_REQUEST_SIZE') (filter_var:
+        // false when it is not a whole number, 2026-11-30); the digits as text are read too, for a
+        // config that does not cast it. (int) of anything else was 0, which read as "no limit".
+        $maxRequestSize = config('security.max_request_size', 2147483648);
+        $this->maxRequestSize = match (true) {
+            is_int($maxRequestSize) => $maxRequestSize,
+            is_string($maxRequestSize) && ctype_digit($maxRequestSize) => (int) $maxRequestSize,
+            default => throw new \InvalidArgumentException('Configuration value for key [security.max_request_size] must be a whole number of bytes.'),
+        };
 
         // Enhanced settings for specific routes (e.g., News with embedded images)
-        $this->enhancedRichTextRoutes = config('security.enhanced_rich_text_routes', []);
-        $this->enhancedAllowedTags = config('security.enhanced_allowed_tags', $this->allowedTags);
-        $this->enhancedAllowedAttributes = config('security.enhanced_allowed_attributes', $this->allowedAttributes);
+        $this->enhancedRichTextRoutes = self::stringList('security.enhanced_rich_text_routes', Config::array('security.enhanced_rich_text_routes', []));
+        $this->enhancedAllowedTags = self::stringList('security.enhanced_allowed_tags', Config::array('security.enhanced_allowed_tags', $this->allowedTags));
+
+        $this->rawFields = self::stringList('security.raw_fields', Config::array('security.raw_fields', ['prompt_text', 'system_prompt']));
+        $this->rawRoutes = self::stringList('security.raw_routes', Config::array('security.raw_routes', ['api/ai/']));
 
         // Ensure HTMLPurifier cache directory exists
         $cachePath = storage_path('framework/cache/htmlpurifier');
@@ -115,7 +150,30 @@ class SecurityMiddleware
     }
 
     /**
+     * A config list of strings (keys dropped: the IP lists come from array_filter()).
+     *
+     * @param  array<array-key, mixed>  $values
+     * @return list<string>
+     *
+     * @throws \InvalidArgumentException an entry that is not a string
+     */
+    private static function stringList(string $key, array $values): array
+    {
+        $strings = [];
+        foreach ($values as $value) {
+            if (! is_string($value)) {
+                throw new \InvalidArgumentException("Configuration value for key [{$key}] must be a list of strings.");
+            }
+            $strings[] = $value;
+        }
+
+        return $strings;
+    }
+
+    /**
      * Handle an incoming request.
+     *
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -151,7 +209,9 @@ class SecurityMiddleware
             }
 
             // 5. Sanitize input data to prevent XSS
-            $this->sanitizeInput($request);
+            if (! $this->isRawRoute($request)) {
+                $this->sanitizeInput($request);
+            }
         }
 
         return $next($request);
@@ -202,24 +262,20 @@ class SecurityMiddleware
             return null;
         }
 
-        // If request has content but invalid Content-Type, reject it
-        if (! empty($request->getContent())) {
-            Log::warning('Invalid Content-Type header', [
-                'content_type' => $rawContentType,
-                'normalized' => $contentType,
-                'path' => $request->path(),
-                'method' => $request->method(),
-                'ip' => $request->ip(),
-            ]);
+        // The request has content (an empty body returned above) with no accepted Content-Type
+        Log::warning('Invalid Content-Type header', [
+            'content_type' => $rawContentType,
+            'normalized' => $contentType,
+            'path' => $request->path(),
+            'method' => $request->method(),
+            'ip' => $request->ip(),
+        ]);
 
-            return response()->json([
-                'value' => false,
-                'result' => 'Invalid Content-Type. Expected application/json, multipart/form-data, or application/x-www-form-urlencoded',
-                'code' => 415,
-            ], 415);
-        }
-
-        return null;
+        return response()->json([
+            'value' => false,
+            'result' => 'Invalid Content-Type. Expected application/json, multipart/form-data, or application/x-www-form-urlencoded',
+            'code' => 415,
+        ], 415);
     }
 
     /**
@@ -288,10 +344,19 @@ class SecurityMiddleware
      * 1. If in blacklist -> DENY
      * 2. If whitelist enabled and not in whitelist -> DENY
      * 3. Otherwise -> ALLOW
+     *
+     * A request with no client address (no REMOTE_ADDR) cannot be checked against either list,
+     * so it is refused whenever one is configured: a deny list cannot rule it out and an allow
+     * list cannot admit it. Only with no lists at all (nothing to check) is it allowed. The null
+     * used to reach isIpInList(string), a TypeError, so such a request answered 500.
      */
     protected function checkIpAccess(Request $request): bool
     {
         $clientIp = $request->ip();
+
+        if ($clientIp === null) {
+            return $this->ipBlacklist === [] && $this->ipWhitelist === [];
+        }
 
         // Rule 1: Blacklist takes precedence (explicit deny)
         if ($this->isIpInList($clientIp, $this->ipBlacklist)) {
@@ -309,6 +374,8 @@ class SecurityMiddleware
 
     /**
      * Check if IP is in given list (supports CIDR notation)
+     *
+     * @param  array<string>  $list
      */
     protected function isIpInList(string $ip, array $list): bool
     {
@@ -407,25 +474,40 @@ class SecurityMiddleware
      */
     protected function sanitizeInput(Request $request): void
     {
-        $input = $request->all();
-        $sanitized = $this->sanitizeArray($input);
-        $request->merge($sanitized);
+        // Replace each bag with its sanitized contents. This used merge(), which writes every
+        // top-level key back through data_set() — and data_set() treats '.' and '*' as path
+        // syntax: {"a.b": "<img ...>"} kept the raw value under the literal key 'a.b' (and added
+        // an empty a.b), and a top-level "*" key overwrote every other field.
+        if ($request->isJson()) {
+            $request->json()->replace($this->sanitizeArray($request->json()->all()));
+        } else {
+            $request->request->replace($this->sanitizeArray($request->request->all()));
+        }
+        $request->query->replace($this->sanitizeArray($request->query->all()));
     }
 
     /**
-     * Recursively sanitize an array
+     * Recursively sanitize an array. $path is the list of keys leading here — a list, not a
+     * dot-joined string: keys may themselves contain '.', and a joined path made
+     * {"prompts.0.prompt_text": ...} or {"": {"x_password": ...}} look like exempt fields.
+     *
+     * @template TKey of array-key
+     *
+     * @param  list<string>  $path
+     * @param  array<TKey, mixed>  $data
+     * @return array<TKey, mixed> the same keys
      */
-    protected function sanitizeArray(array $data, string $parentKey = ''): array
+    protected function sanitizeArray(array $data, array $path = []): array
     {
         $sanitized = [];
 
         foreach ($data as $key => $value) {
-            $fullKey = $parentKey ? "{$parentKey}.{$key}" : $key;
+            $keyPath = [...$path, (string) $key];
 
             if (is_array($value)) {
-                $sanitized[$key] = $this->sanitizeArray($value, $fullKey);
+                $sanitized[$key] = $this->sanitizeArray($value, $keyPath);
             } elseif (is_string($value)) {
-                $sanitized[$key] = $this->sanitizeString($value, $fullKey);
+                $sanitized[$key] = $this->sanitizeString($value, $keyPath);
             } else {
                 $sanitized[$key] = $value;
             }
@@ -435,19 +517,67 @@ class SecurityMiddleware
     }
 
     /**
-     * Sanitize a string value based on field type
+     * Sanitize a string value based on field type.
+     *
+     * @param  list<string>|string  $fieldKey  key path; a string is split on '.' (legacy callers)
      */
-    protected function sanitizeString(string $value, string $fieldKey): string
+    protected function sanitizeString(string $value, array|string $fieldKey): string
     {
-        // Check if this is a rich text field that should preserve some HTML
-        $fieldName = $this->getFieldName($fieldKey);
+        $path = is_array($fieldKey) ? $fieldKey : explode('.', $fieldKey);
 
-        if (in_array($fieldName, $this->richTextFields)) {
+        if ($this->isRawField($path)) {
+            return $value;
+        }
+
+        // Rich text is decided by the field's own key (the last path segment)
+        if (in_array((string) end($path), $this->richTextFields, true)) {
             return $this->sanitizeRichText($value);
         }
 
         // For all other fields, strip ALL HTML tags
         return $this->sanitizePlainText($value);
+    }
+
+    /**
+     * Whether a field is exempt from sanitization: a TOP-LEVEL secret-named field (SECRET_FIELD)
+     * or raw field (security.raw_fields), or a nested field whose dotted path security.raw_fields
+     * lists ('prompts.*.prompt_text', '*' = one key segment).
+     *
+     * Both exemptions used to match the last key segment at any depth, so any free-form object
+     * could carry a key named '..._password' (or 'prompt_text') and store markup unsanitized:
+     * PUT /api/investigations/{id}/nodes/{node} {"tags":{"x_password":"<img ...>"}} kept it.
+     *
+     * @param  array<string>|string  $fieldKey  key path (any keys: they are renumbered), or dotted
+     */
+    protected function isRawField(array|string $fieldKey): bool
+    {
+        $segments = is_array($fieldKey) ? array_values($fieldKey) : explode('.', $fieldKey);
+
+        if (count($segments) === 1) {
+            $key = (string) $segments[0];
+
+            return preg_match(self::SECRET_FIELD, $key) === 1
+                || in_array($key, array_filter($this->rawFields, fn (string $f) => ! str_contains($f, '.')), true);
+        }
+
+        foreach ($this->rawFields as $path) {
+            if (! str_contains($path, '.')) {
+                continue;
+            }
+            $pattern = explode('.', $path);
+            if (count($pattern) !== count($segments)) {
+                continue;
+            }
+            foreach ($pattern as $i => $segment) {
+                if ($segment !== '*' && $segment !== (string) $segments[$i]) {
+                    continue 2;
+                }
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     /**
@@ -461,11 +591,11 @@ class SecurityMiddleware
     }
 
     /**
-     * Sanitize plain text fields - strip ALL HTML
+     * Sanitize plain text fields - strip ALL HTML, keep the text as typed (no entity encoding)
      */
     protected function sanitizePlainText(string $value): string
     {
-        return $this->getPlainTextPurifier()->purify($value);
+        return PlainTextSanitizer::clean($value);
     }
 
     /**
@@ -474,20 +604,6 @@ class SecurityMiddleware
     protected function sanitizeRichText(string $value): string
     {
         return $this->getRichTextPurifier()->purify($value);
-    }
-
-    /**
-     * Get or create the plain text HTMLPurifier instance (strips all HTML).
-     */
-    private function getPlainTextPurifier(): \HTMLPurifier
-    {
-        if ($this->plainTextPurifier === null) {
-            $config = \HTMLPurifier_Config::createDefault();
-            $config->set('HTML.Allowed', '');
-            $config->set('Cache.SerializerPath', storage_path('framework/cache/htmlpurifier'));
-            $this->plainTextPurifier = new \HTMLPurifier($config);
-        }
-        return $this->plainTextPurifier;
     }
 
     /**
@@ -510,6 +626,10 @@ class SecurityMiddleware
                 // Restrict data: URIs to images only (prevent data:text/html XSS)
                 $config->set('Cache.DefinitionImpl', null);
                 $uri = $config->getDefinition('URI');
+                if (! $uri instanceof \HTMLPurifier_URIDefinition) {
+                    // never a purifier that would let data:text/html through
+                    throw new \LogicException('HTMLPurifier returned no URI definition: cannot restrict data: URIs to images');
+                }
                 $uri->addFilter(new class extends \HTMLPurifier_URIFilter {
                     /** @var string */
                     public $name = 'RestrictDataUri';
@@ -523,7 +643,7 @@ class SecurityMiddleware
                     public function filter(&$uri, $config, $context)
                     {
                         if ($uri->scheme === 'data') {
-                            return str_starts_with($uri->path ?? '', 'image/');
+                            return is_string($uri->path) && str_starts_with($uri->path, 'image/');
                         }
                         return true;
                     }
@@ -536,6 +656,14 @@ class SecurityMiddleware
 
     /**
      * Build the HTMLPurifier allowed elements string from the tags array.
+     *
+     * $tagAttrMap is the one reviewed allowlist of attributes: config chooses which tags are
+     * allowed (security.allowed_tags / enhanced_allowed_tags), never which attributes. The config
+     * keys security.allowed_attributes and enhanced_allowed_attributes were loaded but never used
+     * (they disagreed with this map: data-size, title on links), so they were removed; a new
+     * attribute is added here, with its review.
+     *
+     * @param  list<string>  $tags
      */
     protected function buildHtmlPurifierAllowedString(array $tags): string
     {
@@ -559,6 +687,19 @@ class SecurityMiddleware
     /**
      * Check if the current request is for an enhanced rich text route
      */
+    protected function isRawRoute(Request $request): bool
+    {
+        $path = $request->path();
+
+        foreach ($this->rawRoutes as $route) {
+            if (str_starts_with($path, $route)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     protected function isEnhancedRichTextRoute(Request $request): bool
     {
         $path = $request->path();

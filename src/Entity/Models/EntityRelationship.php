@@ -3,8 +3,10 @@
 namespace NewSolari\Core\Entity\Models;
 
 use NewSolari\Core\Entity\BaseEntity;
+use NewSolari\Core\Support\IdentityModels;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
 class EntityRelationship extends BaseEntity
@@ -19,7 +21,7 @@ class EntityRelationship extends BaseEntity
     /**
      * The attributes that are mass assignable.
      *
-     * @var array
+     * @var list<string>
      */
     protected $fillable = [
         'record_id',
@@ -40,7 +42,7 @@ class EntityRelationship extends BaseEntity
     /**
      * The attributes that should be cast.
      *
-     * @var array
+     * @var array<string, string>
      */
     protected $casts = [
         'metadata' => 'array',
@@ -53,7 +55,7 @@ class EntityRelationship extends BaseEntity
     /**
      * The validation rules for the entity.
      *
-     * @var array
+     * @var array<string, string>
      */
     protected $validations = [
         'source_type' => 'required|string|max:64',
@@ -73,7 +75,7 @@ class EntityRelationship extends BaseEntity
     /**
      * The event map for the model.
      *
-     * @var array
+     * @var array<string, class-string>
      */
     protected $dispatchesEvents = [
         'creating' => \NewSolari\Core\Events\RelationshipCreating::class,
@@ -86,6 +88,8 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Get the source entity (polymorphic relation).
+     *
+     * @return \Illuminate\Database\Eloquent\Relations\MorphTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function source(): \Illuminate\Database\Eloquent\Relations\MorphTo
     {
@@ -94,6 +98,8 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Get the target entity (polymorphic relation).
+     *
+     * @return \Illuminate\Database\Eloquent\Relations\MorphTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function target(): \Illuminate\Database\Eloquent\Relations\MorphTo
     {
@@ -102,30 +108,38 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Get the partition this relationship belongs to.
+     *
+     * @return BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function partition(): BelongsTo
     {
-        return $this->belongsTo(app('identity.partition_model'), 'partition_id', 'record_id');
+        return $this->belongsTo(IdentityModels::partition(), 'partition_id', 'record_id');
     }
 
     /**
      * Get the user who created this relationship.
+     *
+     * @return BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function creator(): BelongsTo
     {
-        return $this->belongsTo(app('identity.user_model'), 'created_by', 'record_id');
+        return $this->belongsTo(IdentityModels::user(), 'created_by', 'record_id');
     }
 
     /**
      * Get the user who last updated this relationship.
+     *
+     * @return BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function updater(): BelongsTo
     {
-        return $this->belongsTo(app('identity.user_model'), 'updated_by', 'record_id');
+        return $this->belongsTo(IdentityModels::user(), 'updated_by', 'record_id');
     }
 
     /**
      * Get the relationship type definition.
+     *
+     * @return BelongsTo<RelationshipTypeRegistry, $this>
      */
     public function typeDefinition(): BelongsTo
     {
@@ -134,6 +148,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to only include relationships with a specific source type.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeBySourceType(Builder $query, string $sourceType): Builder
     {
@@ -142,6 +159,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to only include relationships with a specific source.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeBySource(Builder $query, string $sourceType, string $sourceId): Builder
     {
@@ -151,6 +171,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to only include relationships with a specific target type.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeByTargetType(Builder $query, string $targetType): Builder
     {
@@ -159,6 +182,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to only include relationships with a specific target.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeByTarget(Builder $query, string $targetType, string $targetId): Builder
     {
@@ -168,6 +194,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to only include relationships of a specific type.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeByRelationshipType(Builder $query, string $relationshipType): Builder
     {
@@ -176,6 +205,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to only include primary relationships.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopePrimary(Builder $query): Builder
     {
@@ -184,6 +216,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to only include relationships in a specific partition.
+     *
+     * @param  Builder<static>  $query  static: BelongsToPartition::scopeInPartition()'s type
+     * @return Builder<static>
      */
     public function scopeInPartition(Builder $query, string $partitionId): Builder
     {
@@ -192,6 +227,9 @@ class EntityRelationship extends BaseEntity
 
     /**
      * Scope a query to order by priority.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeOrderByPriority(Builder $query, string $direction = 'desc'): Builder
     {
@@ -213,8 +251,9 @@ class EntityRelationship extends BaseEntity
      */
     public function setMetadataValue(string $key, mixed $value): self
     {
+        // Arr::set(): data_set() on an array, typed (data_set's target is a by-reference mixed)
         $metadata = $this->metadata ?? [];
-        data_set($metadata, $key, $value);
+        Arr::set($metadata, $key, $value);
         $this->metadata = $metadata;
 
         return $this;
@@ -223,6 +262,7 @@ class EntityRelationship extends BaseEntity
     /**
      * Merge metadata with existing metadata.
      *
+     * @param  array<string, mixed>  $metadata  free-form, per relationship type
      * @return $this
      */
     public function mergeMetadata(array $metadata): self

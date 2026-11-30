@@ -3,10 +3,22 @@
 namespace NewSolari\Core\Services;
 
 use NewSolari\Core\Plugin\PluginInterface;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\MalformedDataException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 
+/**
+ * A manifest's dependencies are plugin ids ('notes-mini-app'), the ids getDependencies() and the
+ * dependency chain work with. A module declares module ids => version constraints
+ * (ModuleInterface::getDependencies(), every module ['core' => '>=1.0.0']); that map used to be
+ * stored as is, so the chain of every module app was the constraint ['>=1.0.0'] and
+ * validateDependencies() was false for all of them. Module ids are now mapped to the plugin ids of
+ * the registered modules; 'core' is no app and drops out.
+ *
+ * @phpstan-type PluginManifest array{name: string, type: string, version: string, description: string, routes: list<string>, permissions: list<string>, dependencies: list<string>, id?: string, class?: string}
+ */
 class PluginRegistry
 {
     /**
@@ -18,6 +30,8 @@ class PluginRegistry
 
     /**
      * Array of plugin manifests (metadata only).
+     *
+     * @var array<string, PluginManifest>
      */
     protected array $manifests = [];
 
@@ -43,10 +57,12 @@ class PluginRegistry
             return;
         }
 
-        // Try to load from cache first (1 hour TTL)
+        // Try to load from cache first (1 hour TTL); an entry of another shape (another release
+        // wrote it) is a miss
         $cached = Cache::get('plugin_registry_manifests');
-        if ($cached) {
-            $this->manifests = $cached;
+        $cachedManifests = is_array($cached) && $cached !== [] ? self::cachedManifests($cached) : null;
+        if ($cachedManifests !== null) {
+            $this->manifests = $cachedManifests;
             $this->discovered = true;
 
             return;
@@ -62,9 +78,21 @@ class PluginRegistry
         // Discover from ModuleRegistry — modules register via their service providers
         if (app()->bound(\NewSolari\Core\Module\ModuleRegistry::class)) {
             $moduleRegistry = app(\NewSolari\Core\Module\ModuleRegistry::class);
-            foreach ($moduleRegistry->getAllModules() as $module) {
-                $pluginId = $module->getId() . '-' . $module->getType();
+            $modules = $moduleRegistry->getAllModules();
+            // module id => its plugin id, for the dependencies (see the class docblock)
+            $pluginIds = [];
+            foreach ($modules as $module) {
+                $pluginIds[$module->getId()] = $module->getId() . '-' . $module->getType();
+            }
+            foreach ($modules as $module) {
+                $pluginId = $pluginIds[$module->getId()];
                 if (!isset($this->manifests[$pluginId])) {
+                    $dependencies = [];
+                    foreach (array_keys($module->getDependencies()) as $moduleId) {
+                        if (isset($pluginIds[$moduleId])) {
+                            $dependencies[] = $pluginIds[$moduleId];
+                        }
+                    }
                     $this->manifests[$pluginId] = [
                         'name' => $module->getName(),
                         'type' => $module->getType(),
@@ -72,7 +100,7 @@ class PluginRegistry
                         'description' => '',
                         'routes' => [],
                         'permissions' => [],
-                        'dependencies' => $module->getDependencies(),
+                        'dependencies' => $dependencies,
                     ];
                 }
             }
@@ -98,6 +126,9 @@ class PluginRegistry
         $subdirectories = File::directories($directory);
 
         foreach ($subdirectories as $pluginDir) {
+            if (! is_string($pluginDir)) {
+                continue;
+            }
             $pluginName = basename($pluginDir);
             $pluginFile = $pluginDir.'/'.$pluginName.'Plugin.php';
 
@@ -134,13 +165,14 @@ class PluginRegistry
                 return;
             }
 
-            // Store manifest
+            // Store manifest (getDescription() is PluginBase's, not the interface's)
+            $description = method_exists($plugin, 'getDescription') ? $plugin->getDescription() : '';
             $this->manifests[$plugin->getId()] = [
                 'id' => $plugin->getId(),
                 'name' => $plugin->getName(),
                 'type' => $plugin->getType(),
                 'version' => $plugin->getVersion(),
-                'description' => method_exists($plugin, 'getDescription') ? $plugin->getDescription() : '',
+                'description' => is_string($description) ? $description : '',
                 'dependencies' => $plugin->getDependencies(),
                 'permissions' => $plugin->getPermissions(),
                 'routes' => $plugin->getRoutes(),
@@ -159,7 +191,7 @@ class PluginRegistry
     /**
      * Get all registered plugins.
      *
-     * @return array<string, array>
+     * @return array<string, array<string, mixed>>
      */
     public function getAll(): array
     {
@@ -176,17 +208,23 @@ class PluginRegistry
             return $this->plugins[$pluginId];
         }
 
-        // Get manifest
+        // Get manifest (a module-registered app's has no class: no instance here)
         $manifest = $this->manifests[$pluginId] ?? null;
-        if (! $manifest) {
+        if ($manifest === null || ! isset($manifest['class'])) {
             return null;
         }
 
         // Instantiate and cache using Laravel's container for dependency injection
         try {
-            $this->plugins[$pluginId] = app()->make($manifest['class']);
+            $plugin = app()->make($manifest['class']);
+            if (! $plugin instanceof PluginInterface) {
+                Log::error("Plugin does not implement PluginInterface: {$pluginId}");
 
-            return $this->plugins[$pluginId];
+                return null;
+            }
+            $this->plugins[$pluginId] = $plugin;
+
+            return $plugin;
         } catch (\Exception $e) {
             Log::error("Failed to instantiate plugin: {$pluginId}", [
                 'error' => $e->getMessage(),
@@ -198,16 +236,18 @@ class PluginRegistry
 
     /**
      * Get the dependencies for a plugin.
+     *
+     * @return list<string>
      */
     public function getDependencies(string $pluginId): array
     {
-        $manifest = $this->manifests[$pluginId] ?? null;
-
-        return $manifest ? $manifest['dependencies'] : [];
+        return $this->manifests[$pluginId]['dependencies'] ?? [];
     }
 
     /**
      * Get all plugins that depend on the given plugin.
+     *
+     * @return list<string>
      */
     public function getDependents(string $pluginId): array
     {
@@ -225,8 +265,9 @@ class PluginRegistry
     /**
      * Resolve the full dependency chain for a plugin (including transitive dependencies).
      *
-     * @param  array|null  $visited  Pass by reference to track across parallel branches
+     * @param  list<string>|null  $visited  Pass by reference to track across parallel branches
      *
+     * @return list<string>
      * @throws \RuntimeException if circular dependency detected
      */
     public function resolveDependencyChain(string $pluginId, ?array &$visited = null): array
@@ -263,7 +304,8 @@ class PluginRegistry
     /**
      * Validate that all dependencies are present in the given list.
      *
-     * @param  array|null  $visited  Pass by reference to prevent infinite recursion
+     * @param  list<string>|null  $visited  Pass by reference to prevent infinite recursion
+     * @param  array<string>  $enabledPluginIds
      */
     public function validateDependencies(string $pluginId, array $enabledPluginIds, ?array &$visited = null): bool
     {
@@ -296,10 +338,53 @@ class PluginRegistry
 
     /**
      * Get manifest for a specific plugin.
+     *
+     * @return array<string, mixed>|null
      */
     public function getManifest(string $pluginId): ?array
     {
         return $this->manifests[$pluginId] ?? null;
+    }
+
+    /**
+     * The cached manifests, each checked to be a manifest; null when one is not (a miss).
+     *
+     * @param  array<array-key, mixed>  $cached
+     * @return array<string, PluginManifest>|null
+     */
+    private static function cachedManifests(array $cached): ?array
+    {
+        $manifests = [];
+        try {
+            foreach (array_keys($cached) as $pluginId) {
+                if (! is_string($pluginId)) {
+                    return null;
+                }
+                $entry = ArrayShape::object($cached, $pluginId);
+                $manifest = [
+                    'name' => ArrayShape::string($entry, 'name'),
+                    'type' => ArrayShape::string($entry, 'type'),
+                    'version' => ArrayShape::string($entry, 'version'),
+                    'description' => ArrayShape::string($entry, 'description'),
+                    'routes' => ArrayShape::stringList($entry, 'routes'),
+                    'permissions' => ArrayShape::stringList($entry, 'permissions'),
+                    'dependencies' => ArrayShape::stringList($entry, 'dependencies'),
+                ];
+                $id = ArrayShape::stringOrNull($entry, 'id');
+                $class = ArrayShape::stringOrNull($entry, 'class');
+                if ($id !== null) {
+                    $manifest['id'] = $id;
+                }
+                if ($class !== null) {
+                    $manifest['class'] = $class;
+                }
+                $manifests[$pluginId] = $manifest;
+            }
+        } catch (MalformedDataException) {
+            return null;
+        }
+
+        return $manifests;
     }
 
     /**

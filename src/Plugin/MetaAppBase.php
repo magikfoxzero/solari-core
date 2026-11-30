@@ -2,15 +2,21 @@
 
 namespace NewSolari\Core\Plugin;
 
+use NewSolari\Core\Contracts\ConstrainsRecordAccess;
 use NewSolari\Core\Contracts\IdentityUserContract;
 use NewSolari\Core\Entity\BaseEntity;
 use NewSolari\Core\Entity\Models\EntityRelationship;
 use NewSolari\Core\Entity\Models\EntityTypeRegistry;
-use NewSolari\Folders\Models\Folder;
+use NewSolari\Core\Security\RecordAccess;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\DataOrigin;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Illuminate\Support\Facades\Validator;
 
 /**
@@ -32,16 +38,17 @@ abstract class MetaAppBase extends PluginBase
 {
     /**
      * Mini-app dependencies for this meta-app
+     *
+     * @var list<string>
      */
     protected $miniAppDependencies = [];
 
-    /**
-     * Integration logic handler
-     */
-    protected $integrationLogic;
+    // (An `$integrationLogic` property was here, read and written by nothing.)
 
     /**
      * Whether this meta-app supports public data (partition-wide access)
+     *
+     * @var bool
      */
     protected $supportsPublicData = true;
 
@@ -56,6 +63,8 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Get mini-app dependencies
+     *
+     * @return list<string>
      */
     public function getMiniAppDependencies(): array
     {
@@ -64,6 +73,8 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Check if all dependencies are available
+     *
+     * @param  array<string, PluginInterface>  $availablePlugins
      */
     public function checkDependencies(array $availablePlugins): bool
     {
@@ -93,43 +104,51 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Get integration routes
+     *
+     * @return array<string>
      */
     abstract public function getIntegrationRoutes(): array;
 
     /**
      * Initialize integration logic
+     *
+     * @return void
      */
     abstract protected function initializeIntegrationLogic();
 
     /**
      * Get the container model class (e.g., Investigation, Project).
      * This is the main model that holds references to linked entities.
+     *
+     * @return class-string<BaseEntity>
      */
     abstract public function getContainerModel(): string;
 
     /**
      * Get container data validation rules.
+     *
+     * @return array<string, string|object|list<string|object>>
      */
     abstract public function getValidationRules(): array;
 
     /**
      * Get the list of entity types that can be linked to this meta-app's containers.
      *
-     * @return array Array of entity type keys (e.g., ['person', 'place', 'event'])
+     * @return list<string> Array of entity type keys (e.g., ['person', 'place', 'event'])
      */
     abstract public function getLinkableEntityTypes(): array;
 
     /**
      * Get timeline date fields for each linkable entity type.
      *
-     * @return array Associative array of entity_type => [date_field1, date_field2, ...]
+     * @return array<string, list<string>> Associative array of entity_type => [date_field1, date_field2, ...]
      */
     abstract public function getTimelineDateFields(): array;
 
     /**
      * Get visual configuration for each linkable entity type.
      *
-     * @return array Associative array of entity_type => ['icon' => '...', 'color' => '...']
+     * @return array<string, array<string, string>> Associative array of entity_type => ['icon' => '...', 'color' => '...']
      */
     abstract public function getEntityVisualConfig(): array;
 
@@ -182,6 +201,9 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Get data from multiple mini-apps with proper access control
+     *
+     * @param  array<string, array{filters?: array<string, mixed>, limit?: int, offset?: int}>  $miniAppDataRequests
+     * @return array<string, mixed>
      */
     public function getIntegratedData(IdentityUserContract $user, array $miniAppDataRequests): array
     {
@@ -189,7 +211,9 @@ abstract class MetaAppBase extends PluginBase
         $pluginManager = app('plugin.manager');
 
         foreach ($miniAppDataRequests as $miniAppId => $request) {
-            if (! isset($this->miniAppDependencies[$miniAppId])) {
+            // miniAppDependencies lists plugin ids (its values): this was isset() by key, so
+            // every request was refused and the result was always empty
+            if (! in_array($miniAppId, $this->miniAppDependencies, true)) {
                 Log::warning('Invalid mini-app requested', [
                     'meta_app' => $this->getId(),
                     'requested_mini_app' => $miniAppId,
@@ -199,13 +223,15 @@ abstract class MetaAppBase extends PluginBase
             }
 
             try {
-                $miniApp = $pluginManager->getPlugin($miniAppId);
+                // PluginRegistry::get(); this and the two calls below called getPlugin(), which
+                // PluginRegistry has never had: an Error (not caught here) on every call.
+                $miniApp = $pluginManager->get($miniAppId);
 
                 if (! $miniApp instanceof MiniAppBase) {
                     Log::warning('Dependency is not a mini-app', [
                         'meta_app' => $this->getId(),
                         'dependency' => $miniAppId,
-                        'type' => $miniApp->getType(),
+                        'type' => $miniApp?->getType(),
                     ]);
 
                     continue;
@@ -247,6 +273,9 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Apply integration logic to combined data
+     *
+     * @param  array<string, mixed>  $integratedData
+     * @return array<string, mixed>
      */
     protected function applyIntegrationLogic(array $integratedData, IdentityUserContract $user): array
     {
@@ -257,6 +286,8 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Create a meta-app entity that references mini-app data
+     *
+     * @param  array<string, mixed>  $data
      */
     public function createMetaEntity(array $data, IdentityUserContract $user): BaseEntity
     {
@@ -275,7 +306,7 @@ abstract class MetaAppBase extends PluginBase
             Log::info('Meta entity created', [
                 'meta_app' => $this->getId(),
                 'entity_id' => $entity->record_id,
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
 
             return $entity;
@@ -283,7 +314,7 @@ abstract class MetaAppBase extends PluginBase
             Log::error('Failed to create meta entity', [
                 'meta_app' => $this->getId(),
                 'error' => $e->getMessage(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
             throw $e;
         }
@@ -292,6 +323,7 @@ abstract class MetaAppBase extends PluginBase
     /**
      * Validate that all referenced mini-app data is accessible
      *
+     * @param  array<string, mixed>  $data
      * @throws \Exception
      */
     protected function validateMetaEntityData(array $data, IdentityUserContract $user): void
@@ -300,12 +332,21 @@ abstract class MetaAppBase extends PluginBase
 
         foreach ($this->miniAppDependencies as $miniAppId) {
             if (isset($data[$miniAppId])) {
-                $miniApp = $pluginManager->getPlugin($miniAppId);
+                $miniApp = $pluginManager->get($miniAppId);
 
                 if ($miniApp instanceof MiniAppBase) {
                     $modelClass = $miniApp->getDataModel();
 
-                    foreach ($data[$miniAppId] as $itemId) {
+                    $references = $data[$miniAppId];
+                    if (! is_array($references)) {
+                        throw new \Exception("Referenced {$miniAppId} data must be a list of ids");
+                    }
+                    foreach ($references as $itemId) {
+                        // an id, not a list of them: find([...]) is a collection, which reached
+                        // checkDataAccess(BaseEntity) as one, a TypeError
+                        if (! is_string($itemId) && ! is_int($itemId)) {
+                            throw new \Exception("Referenced {$miniAppId} data must be a list of ids");
+                        }
                         $entity = $modelClass::find($itemId);
                         if (! $entity) {
                             throw new \Exception("Referenced {$miniAppId} data not found: {$itemId}");
@@ -322,15 +363,20 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Validate meta data before creation
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
      */
     protected function validateMetaData(array $data, IdentityUserContract $user): array
     {
-        // Basic validation - should be overridden by specific meta-apps
+        // Basic validation - should be overridden by specific meta-apps. The partition and the
+        // author are the server's, never the data's (a client body named them).
+        $namedPartition = $data['partition_id'] ?? null;
         $validatedData = [
             'record_id' => $data['record_id'] ?? \Illuminate\Support\Str::uuid(),
-            'partition_id' => $data['partition_id'] ?? $user->partition_id,
-            'created_by' => $data['created_by'] ?? $user->record_id,
-            'updated_by' => $data['updated_by'] ?? $user->record_id,
+            'partition_id' => $this->storedPartition($user, is_string($namedPartition) && $namedPartition !== '' ? $namedPartition : null),
+            'created_by' => $user->getRecordId(),
+            'updated_by' => $user->getRecordId(),
             'title' => $data['title'] ?? 'Untitled',
             'description' => $data['description'] ?? '',
         ];
@@ -340,6 +386,8 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Create relationship records between meta entity and mini-app data
+     *
+     * @param  array<string, mixed>  $data
      */
     protected function createRelationshipRecords(BaseEntity $metaEntity, array $data, IdentityUserContract $user): void
     {
@@ -349,6 +397,8 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Get meta entity with all related mini-app data
+     *
+     * @return array{meta: array<string, mixed>, relations: array<string, array<mixed>>}
      */
     public function getMetaEntityWithRelations(BaseEntity $metaEntity, IdentityUserContract $user): array
     {
@@ -367,7 +417,7 @@ abstract class MetaAppBase extends PluginBase
         $pluginManager = app('plugin.manager');
 
         foreach ($this->miniAppDependencies as $miniAppId) {
-            $miniApp = $pluginManager->getPlugin($miniAppId);
+            $miniApp = $pluginManager->get($miniAppId);
 
             if ($miniApp instanceof MiniAppBase) {
                 $relationData = $this->getRelatedMiniAppData($metaEntity, $miniApp, $user);
@@ -380,6 +430,9 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Get related mini-app data for a meta entity
+     *
+     * @param  MiniAppBase<*>  $miniApp
+     * @return array<mixed>
      */
     protected function getRelatedMiniAppData(BaseEntity $metaEntity, MiniAppBase $miniApp, IdentityUserContract $user): array
     {
@@ -395,30 +448,31 @@ abstract class MetaAppBase extends PluginBase
     public function checkDataAccess(BaseEntity $entity, IdentityUserContract $user, string $action = 'read'): bool
     {
         // System admins can do anything
-        if ($user->is_system_user) {
+        if ($user->isSystemUser()) {
             return true;
         }
 
-        // Must be in same partition
-        if ($user->partition_id !== $entity->partition_id) {
+        // Must be in same partition (a record with no partition is in no one's)
+        $entityPartitionId = $entity->partitionIdOrNull();
+        if ($entityPartitionId === null || $user->getPartitionId() !== $entityPartitionId) {
             Log::debug('Meta-app data access denied: partition mismatch', [
                 'plugin' => $this->getId(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
                 'entity_id' => $entity->record_id,
                 'action' => $action,
-                'user_partition' => $user->partition_id,
-                'entity_partition' => $entity->partition_id,
+                'user_partition' => $user->getPartitionId(),
+                'entity_partition' => $entityPartitionId,
             ]);
             return false;
         }
 
         // Check partition admin status
-        if ($user->isPartitionAdmin($entity->partition_id)) {
+        if ($user->isPartitionAdmin($entityPartitionId)) {
             return true;
         }
 
         // Check ownership
-        if ($entity->created_by === $user->record_id) {
+        if ($entity->createdByOrNull() === $user->getRecordId()) {
             return true;
         }
 
@@ -442,7 +496,7 @@ abstract class MetaAppBase extends PluginBase
 
         Log::debug('Meta-app data access denied', [
             'plugin' => $this->getId(),
-            'user_id' => $user->record_id,
+            'user_id' => $user->getRecordId(),
             'entity_id' => $entity->record_id,
             'action' => $action,
             'is_public' => $entity->{$this->getPrivacyField()} ?? false,
@@ -458,22 +512,23 @@ abstract class MetaAppBase extends PluginBase
     public function canUserChangePrivacy(BaseEntity $entity, IdentityUserContract $user): bool
     {
         // System admins can do anything
-        if ($user->is_system_user) {
+        if ($user->isSystemUser()) {
             return true;
         }
 
-        // Must be in same partition
-        if ($user->partition_id !== $entity->partition_id) {
+        // Must be in same partition (a record with no partition is in no one's)
+        $entityPartitionId = $entity->partitionIdOrNull();
+        if ($entityPartitionId === null || $user->getPartitionId() !== $entityPartitionId) {
             return false;
         }
 
         // Partition admin
-        if ($user->isPartitionAdmin($entity->partition_id)) {
+        if ($user->isPartitionAdmin($entityPartitionId)) {
             return true;
         }
 
         // Owner
-        return $entity->created_by === $user->record_id;
+        return $entity->createdByOrNull() === $user->getRecordId();
     }
 
     /**
@@ -488,10 +543,8 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Get cache key for meta-app data
-     *
-     * @param  mixed  $id
      */
-    protected function getCacheKey(string $scope, $id = null): string
+    protected function getCacheKey(string $scope, string|int|null $id = null): string
     {
         $key = 'metaapp_'.$this->getId().'_'.$scope;
         if ($id) {
@@ -502,24 +555,21 @@ abstract class MetaAppBase extends PluginBase
     }
 
     /**
-     * Cache meta-app data
+     * Cache meta-app data: a value the cache store serializes as it is (data, not objects)
      *
-     * @param  mixed  $id
-     * @param  mixed  $data
+     * @param  array<array-key, mixed>|string|int|float|bool|null  $data
      */
-    protected function cacheData(string $scope, $id, $data, int $ttl = 3600): void
+    protected function cacheData(string $scope, string|int|null $id, array|string|int|float|bool|null $data, int $ttl = 3600): void
     {
         $cacheKey = $this->getCacheKey($scope, $id);
         Cache::put($cacheKey, $data, $ttl);
     }
 
     /**
-     * Get cached meta-app data
-     *
-     * @param  mixed  $id
-     * @return mixed
+     * Get cached meta-app data: whatever was cached, so the caller narrows it (a value of the
+     * wrong shape is a miss)
      */
-    protected function getCachedData(string $scope, $id)
+    protected function getCachedData(string $scope, string|int|null $id): mixed
     {
         $cacheKey = $this->getCacheKey($scope, $id);
 
@@ -528,10 +578,8 @@ abstract class MetaAppBase extends PluginBase
 
     /**
      * Clear meta-app scoped cache
-     *
-     * @param  mixed  $id
      */
-    public function clearScopedCache(string $scope, $id = null): void
+    public function clearScopedCache(string $scope, string|int|null $id = null): void
     {
         $cacheKey = $this->getCacheKey($scope, $id);
         Cache::forget($cacheKey);
@@ -544,6 +592,8 @@ abstract class MetaAppBase extends PluginBase
     /**
      * Validate container data before creation/update.
      *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
      * @throws \Illuminate\Validation\ValidationException
      */
     public function validateContainerData(array $data, string $operation, IdentityUserContract $user, ?BaseEntity $existingEntity = null): array
@@ -551,8 +601,11 @@ abstract class MetaAppBase extends PluginBase
         $rules = $this->getValidationRules();
         $dataWithDefaults = $data;
 
-        // Capture the session partition from the request before clearing protected fields.
-        $sessionPartitionId = $data['partition_id'] ?? null;
+        // A partition the data names (the client's, or the home partition a controller put in:
+        // InvestigationsController did): only storedPartition() decides, as in
+        // MiniAppBase::validateData()
+        $namedPartition = $data['partition_id'] ?? null;
+        $namedPartition = is_string($namedPartition) && $namedPartition !== '' ? $namedPartition : null;
 
         // Protect system fields from user input
         $protectedFields = ['record_id', 'created_by', 'partition_id', 'updated_by'];
@@ -569,7 +622,7 @@ abstract class MetaAppBase extends PluginBase
             $currentPrivacyValue = (bool) $existingEntity->{$privacyField};
 
             if ($newPrivacyValue !== $currentPrivacyValue && ! $this->canUserChangePrivacy($existingEntity, $user)) {
-                throw new \Exception('Permission denied: only the owner or an administrator can change privacy settings');
+                throw new AccessDeniedHttpException('Permission denied: only the owner or an administrator can change privacy settings');
             }
         }
 
@@ -582,16 +635,17 @@ abstract class MetaAppBase extends PluginBase
             }
         }
 
-        // Set partition ID
-        if (empty($dataWithDefaults['partition_id'])) {
-            $dataWithDefaults['partition_id'] = $sessionPartitionId ?? $user->partition_id;
+        // The partition a new container goes in: the server's. An update keeps its own
+        // (immutable, removed below).
+        if ($operation === 'create') {
+            $dataWithDefaults['partition_id'] = $this->storedPartition($user, $namedPartition);
         }
 
         // Set created_by/updated_by
         if ($operation === 'create' && empty($dataWithDefaults['created_by'])) {
-            $dataWithDefaults['created_by'] = $user->record_id;
+            $dataWithDefaults['created_by'] = $user->getRecordId();
         }
-        $dataWithDefaults['updated_by'] = $user->record_id;
+        $dataWithDefaults['updated_by'] = $user->getRecordId();
 
         // Set privacy field default
         if ($this->supportsPublicData && ! isset($dataWithDefaults[$this->getPrivacyField()])) {
@@ -606,9 +660,14 @@ abstract class MetaAppBase extends PluginBase
                 unset($rules[$field]);
             }
 
+            // The standalone 'required' rule only: str_replace() also turned 'required_with:x'
+            // into 'sometimes_with:x' (no such rule), and strpos() on a rule given as an array
+            // (strings and rule objects) was a TypeError
             foreach ($rules as $field => $rule) {
-                if (strpos($rule, 'required') !== false) {
-                    $rules[$field] = str_replace('required', 'sometimes', $rule);
+                if (is_string($rule)) {
+                    $rules[$field] = implode('|', array_map(fn (string $r): string => $r === 'required' ? 'sometimes' : $r, explode('|', $rule)));
+                } elseif (is_array($rule)) {
+                    $rules[$field] = array_map(fn ($r) => $r === 'required' ? 'sometimes' : $r, $rule);
                 }
             }
         }
@@ -623,12 +682,14 @@ abstract class MetaAppBase extends PluginBase
             throw new \Illuminate\Validation\ValidationException($validator);
         }
 
-        return $validator->validated();
+        // keyed by the rules' attribute names (validated() is typed `array`)
+        return ArrayShape::asObject($validator->validated(), DataOrigin::Input, 'data');
     }
 
     /**
      * Create a new container item.
      *
+     * @param  array<string, mixed>  $data
      * @throws \Exception
      */
     public function createContainerItem(array $data, IdentityUserContract $user): BaseEntity
@@ -638,7 +699,7 @@ abstract class MetaAppBase extends PluginBase
 
             $permissionName = $this->getPermissionName('create');
             if (! $this->checkUserPermission($user, $permissionName)) {
-                throw new \Exception('Permission denied: cannot create container');
+                throw new AccessDeniedHttpException('Permission denied: cannot create container');
             }
 
             $modelClass = $this->getContainerModel();
@@ -647,8 +708,8 @@ abstract class MetaAppBase extends PluginBase
             Log::info('Meta-app container created', [
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
-                'user_id' => $user->record_id,
-                'partition_id' => $entity->partition_id,
+                'user_id' => $user->getRecordId(),
+                'partition_id' => $entity->partitionIdOrNull(),
             ]);
 
             return $entity;
@@ -656,7 +717,7 @@ abstract class MetaAppBase extends PluginBase
             Log::error('Failed to create meta-app container', [
                 'plugin' => $this->getId(),
                 'error' => $e->getMessage(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
             throw $e;
         }
@@ -665,13 +726,14 @@ abstract class MetaAppBase extends PluginBase
     /**
      * Update a container item.
      *
+     * @param  array<string, mixed>  $data
      * @throws \Exception
      */
     public function updateContainerItem(BaseEntity $entity, array $data, IdentityUserContract $user): bool
     {
         try {
             if (! $this->checkDataAccess($entity, $user, 'update')) {
-                throw new \Exception('Permission denied: cannot update this container');
+                throw new AccessDeniedHttpException('Permission denied: cannot update this container');
             }
 
             $validatedData = $this->validateContainerData($data, 'update', $user, $entity);
@@ -680,7 +742,7 @@ abstract class MetaAppBase extends PluginBase
             Log::info('Meta-app container updated', [
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
 
             return $result;
@@ -689,7 +751,7 @@ abstract class MetaAppBase extends PluginBase
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
                 'error' => $e->getMessage(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
             throw $e;
         }
@@ -705,18 +767,18 @@ abstract class MetaAppBase extends PluginBase
     {
         try {
             if (! $this->checkDataAccess($entity, $user, 'delete')) {
-                throw new \Exception('Permission denied: cannot delete this container');
+                throw new AccessDeniedHttpException('Permission denied: cannot delete this container');
             }
 
             // Cascade delete all mini-app records created from this container
             $deletedCount = $this->deleteSourceLinkedRecords($entity->record_id, $user);
 
-            $entity->deleteWithValidation($user->record_id);
+            $entity->deleteWithValidation($user->getRecordId());
 
             Log::info('Meta-app container deleted', [
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
                 'cascade_deleted_count' => $deletedCount,
             ]);
 
@@ -726,7 +788,7 @@ abstract class MetaAppBase extends PluginBase
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
                 'error' => $e->getMessage(),
-                'user_id' => $user->record_id,
+                'user_id' => $user->getRecordId(),
             ]);
             throw $e;
         }
@@ -748,10 +810,12 @@ abstract class MetaAppBase extends PluginBase
         Log::info('Starting cascade delete for source-linked records', [
             'source_plugin' => $sourcePlugin,
             'source_record_id' => $containerRecordId,
-            'user_id' => $user->record_id,
+            'user_id' => $user->getRecordId(),
         ]);
 
-        // List of all mini-app models that support source tracking
+        // List of all mini-app models that support source tracking (use HasSourcePlugin; not
+        // Invoice, whose table has no source columns: on MySQL its query here failed, and was
+        // logged, on every container delete)
         $sourceTrackingModels = [
             \NewSolari\Notes\Models\Note::class,
             \NewSolari\Tasks\Models\Task::class,
@@ -768,7 +832,6 @@ abstract class MetaAppBase extends PluginBase
             \NewSolari\ReferenceMaterials\Models\ReferenceMaterial::class,
             \NewSolari\BlockNotes\Models\BlockNote::class,
             \NewSolari\Folders\Models\Folder::class,
-            \NewSolari\Invoices\Models\Invoice::class,
         ];
 
         foreach ($sourceTrackingModels as $modelClass) {
@@ -783,7 +846,7 @@ abstract class MetaAppBase extends PluginBase
                     ->get();
 
                 foreach ($records as $record) {
-                    $record->deleteWithValidation($user->record_id);
+                    $record->deleteWithValidation($user->getRecordId());
                     $deletedCount++;
                 }
 
@@ -813,30 +876,43 @@ abstract class MetaAppBase extends PluginBase
      * Get container items for user with proper access control.
      *
      * @param  string|null  $partitionId  Override partition context
-     * @return \Illuminate\Database\Eloquent\Builder
+     * @param  array<string, mixed>  $filters
+     * @return \Illuminate\Database\Eloquent\Builder<covariant BaseEntity>
      */
     public function getContainerQuery(IdentityUserContract $user, array $filters = [], ?string $partitionId = null)
     {
         $modelClass = $this->getContainerModel();
         $query = $modelClass::query();
 
-        if (isset($filters['_partition_context'])) {
-            $partitionId = $filters['_partition_context'];
+        // set server-side by the controller (the request's validated partition), a string; a
+        // client's is stripped before the filters get here (MiniAppControllerTrait)
+        if (array_key_exists('_partition_context', $filters)) {
+            $context = $filters['_partition_context'];
+            if (is_string($context) && $context !== '') {
+                $partitionId = $context;
+            }
             unset($filters['_partition_context']);
         }
 
-        $effectivePartitionId = $partitionId ?? $user->partition_id;
-        if (!$user->is_system_user) {
-            $query->where('partition_id', $effectivePartitionId);
+        // The partition the user works in (the one the caller names, else the request's validated
+        // partition - a system user's selected one - else the home partition), and only its
+        // containers, for everyone: system users were not filtered (and PartitionScope skipped them
+        // too), so their lists, searches and exports spanned every partition, as in
+        // MiniAppBase::getDataQuery(). No partition at all: nothing.
+        $effectivePartitionId = $partitionId ?? \NewSolari\Core\Http\PartitionContext::validated(request()) ?? $user->getPartitionId();
+        $modelInstance = new $modelClass;
+        $tableName = $modelInstance->getTable();
+        if ($effectivePartitionId === null || $effectivePartitionId === '') {
+            $query->whereRaw('1 = 0');
+        } else {
+            $query->where("{$tableName}.partition_id", $effectivePartitionId);
         }
 
-        if (! $user->is_system_user && ! $user->isPartitionAdmin($effectivePartitionId)) {
-            $modelInstance = new $modelClass;
-            $tableName = $modelInstance->getTable();
+        if (! $user->isSystemUser() && ! $user->isPartitionAdmin($effectivePartitionId)) {
             $morphType = $modelInstance->getMorphClass();
 
             $query->where(function ($q) use ($user, $tableName, $morphType) {
-                $q->where('created_by', $user->record_id);
+                $q->where('created_by', $user->getRecordId());
 
                 if ($this->supportsPublicData) {
                     $q->orWhere($this->getPrivacyField(), true);
@@ -847,7 +923,7 @@ abstract class MetaAppBase extends PluginBase
                         ->from('record_shares')
                         ->whereColumn('record_shares.shareable_id', "{$tableName}.record_id")
                         ->where('record_shares.shareable_type', $morphType)
-                        ->where('record_shares.shared_with_user_id', $user->record_id)
+                        ->where('record_shares.shared_with_user_id', $user->getRecordId())
                         ->where('record_shares.deleted', false)
                         ->where(function ($expQ) {
                             $expQ->whereNull('record_shares.expires_at')
@@ -862,36 +938,13 @@ abstract class MetaAppBase extends PluginBase
             $folderId = $filters['folder_id'];
             unset($filters['folder_id']);
 
-            // Security: Verify user has access to this folder before filtering
-            $folderQuery = Folder::where('record_id', $folderId);
-            if (!$user->is_system_user) {
-                $folderQuery->where('partition_id', $effectivePartitionId);
-            }
-            $folder = $folderQuery->first();
-
-            if (! $folder) {
-                // Folder doesn't exist or is in a different partition - return empty results
-                Log::debug('Meta-app folder filter denied: folder not found or wrong partition', [
+            // Security: the folder must exist in the partition and be readable (owner, admin,
+            // public, shared), read from the folders table (canReadFolderRow(): this service
+            // may not install the folders package)
+            if (! is_string($folderId) || ! $this->canReadFolderRow($folderId, $user, $effectivePartitionId)) {
+                Log::debug('Meta-app folder filter denied: folder not found, wrong partition or access denied', [
                     'folder_id' => $folderId,
-                    'partition_id' => $effectivePartitionId,
-                    'user_id' => $user->record_id,
-                ]);
-                $query->whereRaw('1 = 0');
-
-                return $query;
-            }
-
-            // Check if user can access this folder (public, owned by user, admin, or shared)
-            $canAccessFolder = $user->is_system_user
-                || $user->isPartitionAdmin($effectivePartitionId)
-                || $folder->created_by === $user->record_id
-                || $folder->is_public
-                || (method_exists($folder, 'userHasShareAccess') && $folder->userHasShareAccess($user, 'view'));
-
-            if (! $canAccessFolder) {
-                Log::debug('Meta-app folder filter denied: access denied', [
-                    'folder_id' => $folderId,
-                    'user_id' => $user->record_id,
+                    'user_id' => $user->getRecordId(),
                 ]);
                 $query->whereRaw('1 = 0');
 
@@ -918,28 +971,23 @@ abstract class MetaAppBase extends PluginBase
             // Relationships can be stored in either direction, so check both
             // Support both singular ('folder', 'investigation') and plural ('folders', 'investigations') forms
             $relatedIds = EntityRelationship::where('partition_id', $effectivePartitionId)
-                ->where(function ($q) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                ->where(function (\Illuminate\Database\Eloquent\Builder $q) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                    $types = array_values(array_filter([$entityTypePlural, $entityTypeSingular]));
                     // Folder is the source, entity is the target
-                    $q->where(function ($sub) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                    $q->where(function (\Illuminate\Database\Eloquent\Builder $sub) use ($folderId, $types) {
                         $sub->where('source_id', $folderId)
                             ->whereIn('source_type', ['folder', 'folders'])
-                            ->where(function ($typeQ) use ($entityTypePlural, $entityTypeSingular) {
-                                $types = array_filter([$entityTypePlural, $entityTypeSingular]);
-                                $typeQ->whereIn('target_type', $types);
-                            });
+                            ->whereIn('target_type', $types);
                     })
                     // Or entity is the source, folder is the target
-                    ->orWhere(function ($sub) use ($folderId, $entityTypePlural, $entityTypeSingular) {
+                    ->orWhere(function (\Illuminate\Database\Eloquent\Builder $sub) use ($folderId, $types) {
                         $sub->where('target_id', $folderId)
                             ->whereIn('target_type', ['folder', 'folders'])
-                            ->where(function ($typeQ) use ($entityTypePlural, $entityTypeSingular) {
-                                $types = array_filter([$entityTypePlural, $entityTypeSingular]);
-                                $typeQ->whereIn('source_type', $types);
-                            });
+                            ->whereIn('source_type', $types);
                     });
                 })
                 ->get()
-                ->map(function ($rel) use ($entityTypePlural, $entityTypeSingular) {
+                ->map(function (EntityRelationship $rel) use ($entityTypePlural, $entityTypeSingular) {
                     // Return the entity ID (not the folder ID)
                     // Check both singular and plural forms
                     $isEntitySource = $rel->source_type === $entityTypePlural
@@ -948,16 +996,24 @@ abstract class MetaAppBase extends PluginBase
                 })
                 ->unique()
                 ->values()
-                ->toArray();
+                ->all();
 
             // Filter to only include items with folder relationship
             $query->whereIn('record_id', $relatedIds);
         }
 
+        // The remaining filters, as MiniAppBase::getDataQuery() applies them: `search` a string
+        // (?search[]=x reached applySearchFilter(string) as an array, a TypeError), others only
+        // real columns of the table with scalar values (where() on any query-string key, an
+        // unknown column or an array value, was an SQL error: a 500).
+        $columns = array_flip(\Illuminate\Support\Facades\Schema::getColumnListing((new $modelClass)->getTable()));
         foreach ($filters as $field => $value) {
             if ($field === 'search') {
+                if (! is_string($value)) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['search' => 'The search filter must be a string.']);
+                }
                 $this->applySearchFilter($query, $value);
-            } else {
+            } elseif (isset($columns[$field]) && is_scalar($value)) {
                 $query->where($field, $value);
             }
         }
@@ -969,7 +1025,7 @@ abstract class MetaAppBase extends PluginBase
      * Apply search filter to query.
      * Should be overridden by specific meta-apps.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder  $query
+     * @param  \Illuminate\Database\Eloquent\Builder<covariant BaseEntity>  $query
      */
     protected function applySearchFilter($query, string $searchTerm): void
     {
@@ -984,20 +1040,33 @@ abstract class MetaAppBase extends PluginBase
      * Find existing entity_relationships between entities already on a container.
      * Used for auto-link prompting when adding new entities.
      *
-     * @param  array  $existingEntityIds  Array of ['type' => 'id'] pairs already on container
+     * @param  array<int, array<string, string>>  $existingEntities  the entities already on the container, each ['type' => ..., 'id' => ...]
      * @param  string  $newEntityType  Type of the new entity being added
      * @param  string  $newEntityId  ID of the new entity being added
      * @param  string  $partitionId  Partition ID for filtering
-     * @return Collection Collection of EntityRelationship records
+     * @param  IdentityUserContract|null  $user  who asks: the rows are theirs only when they may
+     *                                           read the new entity (canUserAccessLinkedEntity), as a
+     *                                           relationship listing needs read access to its entity
+     *                                           (RelationshipControllerTrait::listRelationships). The
+     *                                           rows name the other end by type and id only — the
+     *                                           listing's redaction of an unreadable far end, which
+     *                                           keeps those. Without a user (internal callers) the
+     *                                           rows come unchecked. Unchecked, the endpoint returned
+     *                                           the relationships of any id a caller named (2026-11-29).
+     * @return Collection<int, EntityRelationship>
      */
     public function findExistingRelationships(
         array $existingEntities,
         string $newEntityType,
         string $newEntityId,
-        string $partitionId
+        string $partitionId,
+        ?IdentityUserContract $user = null
     ): Collection {
         if (empty($existingEntities)) {
-            return collect();
+            return (new EntityRelationship)->newCollection();
+        }
+        if ($user !== null && ! $this->canUserAccessLinkedEntity($newEntityType, $newEntityId, $user)) {
+            return (new EntityRelationship)->newCollection();
         }
 
         $existingIds = array_column($existingEntities, 'id');
@@ -1027,17 +1096,16 @@ abstract class MetaAppBase extends PluginBase
      */
     public function resolveEntity(string $entityType, string $entityId): ?BaseEntity
     {
-        $registry = EntityTypeRegistry::where('type_key', $entityType)->first();
-        if (! $registry || ! $registry->model_class) {
+        // registry class if it exists here, else the installed modules' morph map
+        $modelClass = EntityTypeRegistry::resolveModelClass($entityType);
+        if (! $modelClass) {
             return null;
         }
 
-        $modelClass = $registry->model_class;
-        if (! class_exists($modelClass)) {
-            return null;
-        }
+        // the platform's records are BaseEntities; a model of another kind is no linkable entity
+        $entity = $modelClass::find($entityId);
 
-        return $modelClass::find($entityId);
+        return $entity instanceof BaseEntity ? $entity : null;
     }
 
     /**
@@ -1051,13 +1119,18 @@ abstract class MetaAppBase extends PluginBase
     {
         $labelFields = ['title', 'name', 'subject', 'description', 'record_id'];
 
+        // the first of these that is non-empty text (a number reads as its digits)
         foreach ($labelFields as $field) {
-            if (! empty($entity->$field)) {
-                return $entity->$field;
+            $value = $entity->getAttribute($field);
+            if (is_string($value) && $value !== '' && $value !== '0') {
+                return $value;
+            }
+            if ((is_int($value) || is_float($value)) && $value != 0) {
+                return (string) $value;
             }
         }
 
-        return $entity->record_id ?? 'Unknown';
+        return 'Unknown';
     }
 
     /**
@@ -1065,7 +1138,7 @@ abstract class MetaAppBase extends PluginBase
      *
      * @param  string  $entityType  Entity type key
      * @param  BaseEntity  $entity  The entity instance
-     * @return array|null Array with 'date' and 'field' keys, or null if no date found
+     * @return array{date: mixed, field: string}|null Array with 'date' and 'field' keys, or null if no date found
      */
     public function extractTimelineDate(string $entityType, BaseEntity $entity): ?array
     {
@@ -1113,47 +1186,19 @@ abstract class MetaAppBase extends PluginBase
                 $plugin = $pluginManager->get($registry->plugin_id);
 
                 if ($plugin instanceof MiniAppBase) {
-                    return $plugin->checkDataAccess($entity, $user, 'read');
+                    // the model's own rule too, whichever plugin the registry row names
+                    return $plugin->checkDataAccess($entity, $user, 'read')
+                        && (! $entity instanceof ConstrainsRecordAccess || $entity->allowsRecordAccess($user, 'read'));
                 }
             }
 
-            // Fallback: direct entity access check when no plugin is registered
-            // This handles entity types that haven't been migrated to have plugin_id yet
-
-            // System users can access everything
-            if ($user->is_system_user) {
-                return true;
-            }
-
-            // Must be in same partition
-            if (property_exists($entity, 'partition_id') && $entity->partition_id !== $user->partition_id) {
-                return false;
-            }
-
-            // Partition admins can access everything in their partition
-            if (property_exists($entity, 'partition_id') && $user->isPartitionAdmin($entity->partition_id)) {
-                return true;
-            }
-
-            // Owner can access
-            if (property_exists($entity, 'created_by') && $entity->created_by === $user->record_id) {
-                return true;
-            }
-
-            // Public entities can be accessed by anyone in the same partition
-            if (property_exists($entity, 'is_public') && $entity->is_public) {
-                return true;
-            }
-
-            // Check share-based access
-            if (method_exists($entity, 'userHasShareAccess')) {
-                if ($entity->userHasShareAccess($user, 'view')) {
-                    return true;
-                }
-            }
-
-            // Default: deny access
-            return false;
+            // Fallback when no plugin is registered or loaded in this app (entity types without
+            // a plugin_id, a mini-app this service does not boot): the generic rules —
+            // system user, same partition and partition admin / owner / public / live share —
+            // plus the model's own (ConstrainsRecordAccess: an old blocknote version is its
+            // owner's and admins' only; the hand-written copy of the generic rules that was here
+            // returned it to everyone when it had been public).
+            return RecordAccess::canRead($entity, $user);
         } catch (\Exception $e) {
             Log::error('Error checking linked entity access', [
                 'entity_type' => $entityType,
@@ -1169,29 +1214,39 @@ abstract class MetaAppBase extends PluginBase
      * Filters out nodes for entities the user cannot access.
      * Returns node data as arrays with display_label resolved.
      *
-     * @param  Collection  $nodes  Collection of node records
+     * A node whose entity type or id is not a string links to nothing it could read: restricted.
+     *
+     * @template TNode of object
+     *
+     * @param  Collection<int, TNode>  $nodes  node models (InvestigationNode, EventPlanNode, ...) or plain
+     *         objects; a template, as Collection is invariant in its value type
      * @param  IdentityUserContract  $user  The user to check access for
-     * @return array Array of node data with access info and display labels
+     * @return array<int, array<string, mixed>> node data with access info and display labels
      */
     public function getVisibleNodesForUser(Collection $nodes, IdentityUserContract $user): array
     {
-        return $nodes->map(function ($node) use ($user) {
-            $canAccess = $this->canUserAccessLinkedEntity(
-                $node->entity_type,
-                $node->entity_id,
-                $user
-            );
-
+        return $nodes->map(
+            /** @return array<string, mixed> */
+            function (object $node) use ($user): array {
             // Convert node to array - handle both Eloquent models and stdClass
-            if (method_exists($node, 'toArray')) {
-                $nodeData = $node->toArray();
-                // Add display_label from accessor (resolves entity label)
-                $nodeData['display_label'] = $node->display_label ?? $node->entity_id;
+            if ($node instanceof Model) {
+                // attribute names (toArray() is typed `array`)
+                $nodeData = ArrayShape::asObject($node->toArray(), DataOrigin::Internal, 'node');
+                $entityType = $node->getAttribute('entity_type');
+                $entityId = $node->getAttribute('entity_id');
+                // display_label from the accessor (resolves entity label)
+                $label = $node->getAttribute('display_label') ?? $entityId;
             } else {
                 // Handle stdClass (used in tests)
-                $nodeData = (array) $node;
-                $nodeData['display_label'] = $node->display_label ?? $node->entity_id ?? 'Unknown';
+                $nodeData = ArrayShape::asObject(get_object_vars($node), DataOrigin::Internal, 'node');
+                $entityType = $nodeData['entity_type'] ?? null;
+                $entityId = $nodeData['entity_id'] ?? null;
+                $label = $nodeData['display_label'] ?? $entityId ?? 'Unknown';
             }
+            $nodeData['display_label'] = $label;
+
+            $canAccess = is_string($entityType) && is_string($entityId)
+                && $this->canUserAccessLinkedEntity($entityType, $entityId, $user);
 
             // Add access control info
             $nodeData['can_access'] = $canAccess;
@@ -1199,12 +1254,45 @@ abstract class MetaAppBase extends PluginBase
 
             // If user can't access, mask sensitive data but keep position for graph layout
             if (! $canAccess) {
-                $nodeData['display_label'] = 'Restricted Entity';
-                $nodeData['notes'] = null;
-                $nodeData['tags'] = [];
+                $nodeData = $this->maskRestrictedNode($nodeData, $node);
             }
 
             return $nodeData;
-        })->values()->toArray();
+            }
+        )->values()->all();
+    }
+
+    /**
+     * A node whose record the user may not read keeps what places it on the canvas (ids, type,
+     * position, size, style, flags) and nothing written about or resolved from the record:
+     * the display label (which IS label_override when one is set), label_override itself, notes
+     * and tags, the linked record wherever the node carries it (an appended resolved_entity, as
+     * EventPlanNode has) and every relation loaded on the node.
+     *
+     * label_override used to be left in place while the display_label it had become was masked,
+     * so every caller that output the node array showed the restricted record's label
+     * (investigations stripped it itself, 2026-11-29; other callers did not).
+     *
+     * @param  array<string, mixed>  $nodeData
+     * @return array<string, mixed>
+     */
+    private function maskRestrictedNode(array $nodeData, mixed $node): array
+    {
+        if ($node instanceof Model) {
+            foreach (array_keys($node->getRelations()) as $relation) {
+                unset($nodeData[$relation], $nodeData[Str::snake($relation)]);
+            }
+        }
+        unset($nodeData['entity']);
+
+        $nodeData['display_label'] = 'Restricted Entity';
+        $nodeData['label_override'] = null;
+        $nodeData['notes'] = null;
+        $nodeData['tags'] = [];
+        if (array_key_exists('resolved_entity', $nodeData)) {
+            $nodeData['resolved_entity'] = null;
+        }
+
+        return $nodeData;
     }
 }

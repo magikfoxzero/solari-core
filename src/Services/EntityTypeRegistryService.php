@@ -13,7 +13,7 @@ class EntityTypeRegistryService
     /**
      * Register a new entity type.
      *
-     * @param  array  $options  Additional options (table_name, icon, category, etc.)
+     * @param  array<string, mixed>  $options  Additional options (table_name, icon, category, etc.)
      */
     public function register(
         string $typeKey,
@@ -32,6 +32,11 @@ class EntityTypeRegistryService
             $tableName = $options['table_name'];
         } else {
             try {
+                // only a model has getTable(); any other class takes the reflection path below,
+                // as its undefined-method Error did
+                if (! is_subclass_of($modelClass, Model::class)) {
+                    throw new \InvalidArgumentException("Not an Eloquent model: {$modelClass}");
+                }
                 $tableName = (new $modelClass)->getTable();
             } catch (\Throwable $e) {
                 // Model cannot be instantiated without parameters
@@ -101,7 +106,8 @@ class EntityTypeRegistryService
             throw new \Exception("Entity type not found: {$typeKey}");
         }
 
-        return $entityType->unregister();
+        // Model::delete(): null when there was no row to delete, which is not a deletion
+        return $entityType->unregister() === true;
     }
 
     /**
@@ -126,6 +132,8 @@ class EntityTypeRegistryService
 
     /**
      * Get all registered entity types.
+     *
+     * @return Collection<int, EntityTypeRegistry>
      */
     public function getAll(bool $activeOnly = true): Collection
     {
@@ -136,6 +144,8 @@ class EntityTypeRegistryService
 
     /**
      * Get entity types grouped by category.
+     *
+     * @return Collection<array-key, \Illuminate\Database\Eloquent\Collection<int, EntityTypeRegistry>>
      */
     public function getAllByCategory(): Collection
     {
@@ -217,6 +227,8 @@ class EntityTypeRegistryService
 
     /**
      * Update entity type configuration.
+     *
+     * @param  array<string, mixed>  $config
      */
     public function updateConfig(string $typeKey, array $config): bool
     {
@@ -245,6 +257,8 @@ class EntityTypeRegistryService
 
     /**
      * Get all entity types for a plugin.
+     *
+     * @return Collection<int, EntityTypeRegistry>
      */
     public function getForPlugin(string $pluginId): Collection
     {
@@ -254,30 +268,29 @@ class EntityTypeRegistryService
     /**
      * Bulk register entity types (useful for plugin installation).
      *
-     * @param  array  $types  Array of type definitions
-     * @return Collection Collection of created EntityTypeRegistry models
+     * @param  list<array{type_key: string, model_class: string, display_name: string, options?: array<string, mixed>}>  $types  Array of type definitions
+     * @return Collection<int, EntityTypeRegistry> Collection of created EntityTypeRegistry models
      */
     public function bulkRegister(array $types): Collection
     {
-        $registered = collect();
+        $registered = [];
 
         foreach ($types as $typeData) {
             try {
-                $entityType = $this->register(
+                $registered[] = $this->register(
                     $typeData['type_key'],
                     $typeData['model_class'],
                     $typeData['display_name'],
                     $typeData['options'] ?? []
                 );
-                $registered->push($entityType);
             } catch (\Exception $e) {
                 Log::error('Failed to register entity type: '.$e->getMessage(), [
-                    'type_key' => $typeData['type_key'] ?? 'unknown',
+                    'type_key' => $typeData['type_key'],
                 ]);
             }
         }
 
-        return $registered;
+        return collect($registered);
     }
 
     /**

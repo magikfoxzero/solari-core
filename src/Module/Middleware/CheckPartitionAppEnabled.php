@@ -2,6 +2,7 @@
 
 namespace NewSolari\Core\Module\Middleware;
 
+use NewSolari\Core\Contracts\IdentityUserContract;
 use NewSolari\Core\Contracts\PartitionAppServiceContract;
 use Closure;
 use Illuminate\Http\Request;
@@ -25,6 +26,8 @@ class CheckPartitionAppEnabled
 
     /**
      * Handle an incoming request.
+     *
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next, ?string $pluginId = null): Response
     {
@@ -68,7 +71,7 @@ class CheckPartitionAppEnabled
             Log::warning('App access denied - disabled for partition', [
                 'plugin_id' => $pluginId,
                 'partition_id' => $partitionId,
-                'user_id' => $request->user()?->record_id ?? $request->attributes->get('authenticated_user')?->record_id,
+                'user_id' => $this->user($request)?->getRecordId(),
                 'path' => $request->path(),
                 'method' => $request->method(),
             ]);
@@ -85,14 +88,14 @@ class CheckPartitionAppEnabled
         $isAdminOnly = $this->service->isAdminOnly($partitionId, $pluginId);
 
         if ($isAdminOnly) {
-            $user = $request->user() ?? $request->attributes->get('authenticated_user');
-            $isAdmin = $user?->is_system_user || ($user && method_exists($user, 'isPartitionAdmin') && $user->isPartitionAdmin($partitionId));
+            $user = $this->user($request);
+            $isAdmin = $user !== null && ($user->isSystemUser() || $user->isPartitionAdmin($partitionId));
 
             if (! $isAdmin) {
                 Log::warning('App access denied - admin only', [
                     'plugin_id' => $pluginId,
                     'partition_id' => $partitionId,
-                    'user_id' => $user?->record_id,
+                    'user_id' => $user?->getRecordId(),
                     'path' => $request->path(),
                     'method' => $request->method(),
                 ]);
@@ -115,22 +118,27 @@ class CheckPartitionAppEnabled
      */
     protected function getPartitionId(Request $request): ?string
     {
-        // 1. Trusted attributes (set by upstream middleware)
-        $partitionId = $request->attributes->get('partition_id');
-
-        // 2. Header (set by frontend — never read from POST body to prevent injection)
-        if (! $partitionId) {
-            $partitionId = $request->header('X-Partition-ID') ?? $request->header('X-Partition');
-        }
+        // 1. Trusted attributes (set by upstream middleware), else 2. the partition headers'
+        // single value (never the POST body) — see PartitionContext
+        $partitionId = \NewSolari\Core\Http\PartitionContext::current($request);
 
         // 3. Authenticated user's partition
         if (! $partitionId) {
-            $user = $request->user() ?? $request->attributes->get('authenticated_user');
-            if ($user) {
-                $partitionId = $user->partition_id;
-            }
+            $partitionId = $this->user($request)?->getPartitionId();
         }
 
         return $partitionId;
+    }
+
+    /**
+     * The authenticated user (the guard's, else the one AuthenticationMiddleware attached), read
+     * through the contract: `$user->partition_id` / `->is_system_user` are null on any implementer
+     * that is not the Eloquent model, and a null system flag or partition changes the decision.
+     */
+    private function user(Request $request): ?IdentityUserContract
+    {
+        $user = $request->user() ?? $request->attributes->get('authenticated_user');
+
+        return $user instanceof IdentityUserContract ? $user : null;
     }
 }

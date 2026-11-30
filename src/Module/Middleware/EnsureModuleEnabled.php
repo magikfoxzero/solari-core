@@ -10,6 +10,9 @@ use Symfony\Component\HttpFoundation\Response;
 
 class EnsureModuleEnabled
 {
+    /**
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
+     */
     public function handle(Request $request, Closure $next, string $module): Response
     {
         // Validate module slug format to prevent injection attacks

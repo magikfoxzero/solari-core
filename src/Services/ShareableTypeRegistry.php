@@ -4,6 +4,9 @@ namespace NewSolari\Core\Services;
 
 class ShareableTypeRegistry
 {
+    /**
+     * @var array<string, array{model: string, morph_alias: string}>
+     */
     protected array $types = [];
 
     public function register(string $pluralKey, string $modelClass, string $morphAlias): void
@@ -24,6 +27,9 @@ class ShareableTypeRegistry
         return $this->types[$pluralKey]['morph_alias'] ?? null;
     }
 
+    /**
+     * @return array<string, array{model: string, morph_alias: string}>
+     */
     public function getAllTypes(): array
     {
         return $this->types;
@@ -34,6 +40,9 @@ class ShareableTypeRegistry
         return isset($this->types[$pluralKey]);
     }
 
+    /**
+     * @return list<string>
+     */
     public function getRegisteredKeys(): array
     {
         return array_keys($this->types);

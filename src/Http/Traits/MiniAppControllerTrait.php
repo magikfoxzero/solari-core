@@ -3,17 +3,37 @@
 namespace NewSolari\Core\Http\Traits;
 
 use NewSolari\Core\Constants\ApiConstants;
+use NewSolari\Core\Support\MalformedDataException;
+use NewSolari\Core\Support\Pagination;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use NewSolari\Core\Contracts\IdentityUserContract;
+use NewSolari\Core\Plugin\MiniAppBase;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Auth\AuthenticationException;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Trait MiniAppControllerTrait
  *
  * Provides common functionality for MiniApp plugin controllers
  * following DRY principles to reduce code duplication.
+ *
+ * The plugin every *WithPlugin() method takes is the controller's mini-app (MiniAppBase: every
+ * controller that uses this trait passes one). It was typed `object`, so nothing checked that the
+ * methods called on it (getDataModel(), checkDataAccess(), deleteDataItem(), ...) exist.
+ *
+ * Each action answers an HttpExceptionInterface itself (its status, in the app's response shape)
+ * and lets HttpResponseException and Laravel's authentication / authorization / validation
+ * exceptions through to the framework before its catch (\Exception): a plugin method called here
+ * (FoldersPlugin / TagsPlugin updateDataItem() and deleteDataItem() throw AuthorizationException,
+ * plugin validation throws ValidationException) came back as the catch's 500.
  *
  * @requires \NewSolari\Core\Http\BaseController This trait expects to be used
  *           in controllers that extend BaseController or implement getAuthenticatedUser()
@@ -28,6 +48,8 @@ trait MiniAppControllerTrait
 
     /**
      * Get relations to be loaded (override in controller if needed)
+     *
+     * @return list<string>
      */
     protected function getRelations(): array
     {
@@ -104,8 +126,10 @@ trait MiniAppControllerTrait
      *
      * Converts plugin IDs like 'blocknotes-mini-app' to 'blocknotes'
      * for permission names like 'blocknotes.read'
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function getPermissionBaseName(object $plugin): string
+    protected function getPermissionBaseName(MiniAppBase $plugin): string
     {
         // Plugin ID map for special cases
         $permissionMap = [
@@ -137,7 +161,7 @@ trait MiniAppControllerTrait
         }
 
         // Default: try to extract from plugin ID by removing '-mini-app' or '-meta-app' suffix
-        $baseName = preg_replace('/-(mini|meta|standalone)-app$/', '', $pluginId);
+        $baseName = preg_replace('/-(mini|meta|standalone)-app$/', '', $pluginId) ?? $pluginId; // null: a PCRE error
 
         // Convert hyphens to underscores for consistency
         return str_replace('-', '_', $baseName);
@@ -145,33 +169,35 @@ trait MiniAppControllerTrait
 
     /**
      * Standard index implementation
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function indexWithPlugin(Request $request, object $plugin, string $queryMethod, string $permissionAction = 'read'): JsonResponse
+    protected function indexWithPlugin(Request $request, MiniAppBase $plugin, string $queryMethod, string $permissionAction = 'read'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
 
-            $user->load('permissions', 'groups.permissions');
+            $user->load(['permissions', 'groups.permissions']);
 
             $permissionName = $this->getPermissionBaseName($plugin).'.'.$permissionAction;
             if (! $plugin->checkUserPermission($user, $permissionName)) {
                 return $this->errorResponse('Permission denied', 403);
             }
 
-            // Exclude internal request attributes that should not be used as filters
-            $filters = $request->except(['per_page', 'page', 'partition_id', 'authenticated_user']);
+            // The client's filters, without the control keys and the server's own
+            // (_partition_context / _export_limit: see pluginListFilters())
+            $filters = $this->pluginListFilters($request, ['per_page', 'page']);
 
-            // Add partition context from request header for proper scoping
-            $partitionId = $this->getPartitionId($request);
-            if ($partitionId) {
-                $filters['_partition_context'] = $partitionId;
+            // per_page at most PAGINATION_MAX; not a positive integer: a 422 (the cast made
+            // ?per_page=abc a page of 1, ?per_page[]=1 too)
+            $perPage = Pagination::perPage($request);
+
+            // the plugin's query method (getDataQuery() or its own, named by the controller):
+            // every one returns getDataQuery()'s Eloquent builder; anything else is our bug
+            $query = $this->pluginListQuery($plugin, $queryMethod, $user, $filters, ! empty($this->getRelations()));
+            if (! $query instanceof Builder) {
+                throw new \LogicException(get_class($plugin).'::'.$queryMethod.'() did not return an Eloquent query');
             }
-
-            $query = $plugin->$queryMethod($user, $filters, ! empty($this->getRelations()));
-
-            // Validate per_page with max limit to prevent resource exhaustion
-            $perPage = min((int) $request->get('per_page', ApiConstants::PAGINATION_DEFAULT), ApiConstants::PAGINATION_MAX);
-            $perPage = max($perPage, ApiConstants::PAGINATION_MIN); // Ensure at least 1
             $items = $query->paginate($perPage);
 
             $pluginName = strtolower($plugin->getName());
@@ -189,6 +215,13 @@ trait MiniAppControllerTrait
                 ],
             ]);
 
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Index failed', ['plugin' => $plugin->getId(), 'error' => $e->getMessage()]);
 
@@ -197,31 +230,88 @@ trait MiniAppControllerTrait
     }
 
     /**
-     * Standard store implementation
+     * A list request's filters for the plugin's query: the query string and body without $control
+     * (pagination, format, the search term) and without the keys only the server sets -
+     * `_partition_context`, `_export_limit`, partition_id and the authenticated user - plus
+     * `_partition_context` = the request's validated partition (PartitionContext::validated()).
+     *
+     * The plugins read `_partition_context` as the partition to list (MiniAppBase::getDataQuery(),
+     * MetaAppBase::getContainerQuery()). It was overwritten only when the request had a partition,
+     * and the export never set it: a client's `?_partition_context=` reached them as given (an
+     * array was a TypeError, a 500).
+     *
+     * @param  list<string>  $control
+     * @return array<array-key, mixed>
      */
-    protected function storeWithPlugin(Request $request, object $plugin, string $createMethod, string $permissionAction = 'create'): JsonResponse
+    protected function pluginListFilters(Request $request, array $control): array
+    {
+        $filters = $request->except([...$control, '_partition_context', '_export_limit', 'partition_id', 'authenticated_user']);
+        $partitionId = \NewSolari\Core\Http\PartitionContext::validated($request);
+        if ($partitionId !== null) {
+            $filters['_partition_context'] = $partitionId;
+        }
+
+        return $filters;
+    }
+
+    /**
+     * The list query of indexWithPlugin() / searchWithPlugin(): $queryMethod($user, $filters), plus
+     * $withRelations where the method's third parameter is a bool (the plugins' own query methods).
+     * getDataQuery()'s third parameter is the partition to read: it gets none, so its own rule
+     * applies - the request's working partition (_partition_context, the validated partition,
+     * else the user's home). It was passed the bool too, which PHP made the partition id '1' or
+     * '': a system user who selected no partition listed nothing through FoldersController.
+     *
+     * @param  MiniAppBase<*>  $plugin
+     * @param  array<array-key, mixed>  $filters
+     * @return mixed what the method returns (the callers check it is a query)
+     */
+    private function pluginListQuery(MiniAppBase $plugin, string $queryMethod, IdentityUserContract $user, array $filters, bool $withRelations): mixed
+    {
+        $third = (new \ReflectionMethod($plugin, $queryMethod))->getParameters()[2] ?? null;
+        $type = $third?->getType();
+
+        return $type instanceof \ReflectionNamedType && $type->getName() === 'bool'
+            ? $plugin->$queryMethod($user, $filters, $withRelations)
+            : $plugin->$queryMethod($user, $filters);
+    }
+
+    /**
+     * Standard store implementation
+     *
+     * @param  MiniAppBase<*>  $plugin
+     */
+    protected function storeWithPlugin(Request $request, MiniAppBase $plugin, string $createMethod, string $permissionAction = 'create'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
 
-            $user->load('permissions', 'groups.permissions');
+            $user->load(['permissions', 'groups.permissions']);
 
             $permissionName = $this->getPermissionBaseName($plugin).'.'.$permissionAction;
             if (! $plugin->checkUserPermission($user, $permissionName)) {
                 return $this->errorResponse('Permission denied', 403);
             }
 
-            // Use validated() for FormRequest, all() for regular Request
+            // Use validated() for FormRequest, all() for regular Request, without the fields the
+            // server owns: the plugin stores the record in the request's partition as the user
+            // (PluginBase::storedPartition(); a client's partition_id here was the partition the
+            // record went in)
             $data = $request instanceof FormRequest ? $request->validated() : $request->all();
+            unset($data['partition_id'], $data['created_by'], $data['updated_by']);
             $item = $plugin->$createMethod($data, $user);
+            if (! $item instanceof Model) {
+                // the plugin's create method (createDataItem() or its own) returns the new record
+                throw new \LogicException(get_class($plugin).'::'.$createMethod.'() did not return a model');
+            }
 
             $pluginName = strtolower($plugin->getName());
             // Handle irregular plurals and special cases
             $itemKey = $this->getSingularForm($pluginName);
 
             // Load relations if needed
-            if (method_exists($this, 'getRelations') && ! empty($this->getRelations())) {
-                $relations = $this->getRelations();
+            $relations = $this->getRelations();
+            if ($relations !== []) {
                 // Only load relations that aren't already loaded
                 $unloadedRelations = array_filter($relations, function ($relation) use ($item) {
                     return ! $item->relationLoaded($relation);
@@ -240,6 +330,13 @@ trait MiniAppControllerTrait
             $errorMessage = 'Validation failed: '.implode(', ', array_keys($e->errors()));
 
             return $this->errorResponse($errorMessage, 422, ['errors' => $e->errors()]);
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Store failed', ['plugin' => $plugin->getId(), 'error' => $e->getMessage()]);
 
@@ -249,8 +346,10 @@ trait MiniAppControllerTrait
 
     /**
      * Standard show implementation
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function showWithPlugin(Request $request, string $id, object $plugin, string $permissionAction = 'read'): JsonResponse
+    protected function showWithPlugin(Request $request, string $id, MiniAppBase $plugin, string $permissionAction = 'read'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
@@ -271,6 +370,13 @@ trait MiniAppControllerTrait
 
             return $this->successResponse([$itemKey => $item->toArray()]);
 
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Show failed', ['plugin' => $plugin->getId(), 'id' => $id, 'error' => $e->getMessage()]);
 
@@ -280,8 +386,10 @@ trait MiniAppControllerTrait
 
     /**
      * Standard update implementation
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function updateWithPlugin(Request $request, string $id, object $plugin, string $updateMethod, string $permissionAction = 'update'): JsonResponse
+    protected function updateWithPlugin(Request $request, string $id, MiniAppBase $plugin, string $updateMethod, string $permissionAction = 'update'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
@@ -308,8 +416,15 @@ trait MiniAppControllerTrait
             $pluginName = strtolower($plugin->getName());
             $itemKey = $this->getSingularForm($pluginName);
 
+            // fresh() is null when the row went away during the request (deleted by another
+            // request): `fresh()->toArray()` was a TypeError, a 500. It is gone: 404.
+            $fresh = $item->fresh();
+            if ($fresh === null) {
+                return $this->errorResponse('Item not found', 404);
+            }
+
             return $this->successResponse([
-                $itemKey => $item->fresh()->toArray(),
+                $itemKey => $fresh->toArray(),
                 'message' => ucfirst(str_replace('_', ' ', $itemKey)).' updated successfully',
             ]);
 
@@ -317,6 +432,13 @@ trait MiniAppControllerTrait
             $errorMessage = 'Validation failed: '.implode(', ', array_keys($e->errors()));
 
             return $this->errorResponse($errorMessage, 422, ['errors' => $e->errors()]);
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Update failed', ['plugin' => $plugin->getId(), 'id' => $id, 'error' => $e->getMessage()]);
 
@@ -326,8 +448,10 @@ trait MiniAppControllerTrait
 
     /**
      * Standard destroy implementation
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function destroyWithPlugin(Request $request, string $id, object $plugin, string $permissionAction = 'delete'): JsonResponse
+    protected function destroyWithPlugin(Request $request, string $id, MiniAppBase $plugin, string $permissionAction = 'delete'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
@@ -351,6 +475,13 @@ trait MiniAppControllerTrait
 
             return $this->successResponse(['message' => 'Item deleted successfully']);
 
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Delete failed', ['plugin' => $plugin->getId(), 'id' => $id, 'error' => $e->getMessage()]);
 
@@ -373,17 +504,24 @@ trait MiniAppControllerTrait
 
     /**
      * Standard search implementation
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function searchWithPlugin(Request $request, object $plugin, string $queryMethod, string $permissionAction = 'read'): JsonResponse
+    protected function searchWithPlugin(Request $request, MiniAppBase $plugin, string $queryMethod, string $permissionAction = 'read'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
 
-            $user->load('permissions', 'groups.permissions');
-
+            // ?q[]=x reached strlen() below as an array: a TypeError, so a 500 in every mini-app search
             $searchTerm = $request->get('q', '');
-            // Exclude internal request attributes that should not be used as filters
-            $filters = $request->except(['q', 'per_page', 'page', 'partition_id', 'authenticated_user']);
+            if ($searchTerm !== null && ! is_string($searchTerm)) {
+                return $this->errorResponse('Search term must be a string', 422);
+            }
+
+            $user->load(['permissions', 'groups.permissions']);
+
+            // The client's filters, without the control keys and the server's own
+            $filters = $this->pluginListFilters($request, ['q', 'per_page', 'page']);
 
             if (empty($searchTerm)) {
                 return $this->errorResponse('Search term is required', 400);
@@ -394,21 +532,17 @@ trait MiniAppControllerTrait
                 return $this->errorResponse('Search term too long (max '.ApiConstants::SEARCH_TERM_MAX_LENGTH.' characters)', 400);
             }
 
-            // Sanitize search term to prevent LIKE pattern injection
-            $sanitizedSearchTerm = $this->escapeLikePattern($searchTerm);
+            // LIKE escaping is done by each plugin's applySearchFilter() (all of them escape);
+            // escaping here too turned "_" into "\\_", so terms with _ or % never matched.
 
-            // Add partition context from request header for proper scoping
-            $partitionId = $this->getPartitionId($request);
-            if ($partitionId) {
-                $filters['_partition_context'] = $partitionId;
+            // per_page at most PAGINATION_MAX; not a positive integer: a 422
+            $perPage = Pagination::perPage($request);
+
+            $query = $this->pluginListQuery($plugin, $queryMethod, $user, $filters, true);
+            if (! $query instanceof Builder) {
+                throw new \LogicException(get_class($plugin).'::'.$queryMethod.'() did not return an Eloquent query');
             }
-
-            $query = $plugin->$queryMethod($user, $filters, true);
-            $plugin->applySearchFilter($query, $sanitizedSearchTerm);
-
-            // Validate per_page with max limit to prevent resource exhaustion
-            $perPage = min((int) $request->get('per_page', ApiConstants::PAGINATION_DEFAULT), ApiConstants::PAGINATION_MAX);
-            $perPage = max($perPage, ApiConstants::PAGINATION_MIN); // Ensure at least 1
+            $plugin->applySearchTerm($query, $searchTerm);
             $results = $query->paginate($perPage);
 
             // Use resource name instead of generic 'results' for consistency with index endpoints
@@ -426,6 +560,13 @@ trait MiniAppControllerTrait
                     'to' => $results->lastItem(),
                 ],
             ]);
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Search failed', ['plugin' => $plugin->getId(), 'error' => $e->getMessage()]);
 
@@ -436,13 +577,15 @@ trait MiniAppControllerTrait
     /**
      * Standard export implementation
      * Enforces row limits to prevent DoS attacks via large exports.
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function exportWithPlugin(Request $request, object $plugin, string $exportMethod, string $permissionAction = 'export'): JsonResponse
+    protected function exportWithPlugin(Request $request, MiniAppBase $plugin, string $exportMethod, string $permissionAction = 'export'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
 
-            $user->load('permissions', 'groups.permissions');
+            $user->load(['permissions', 'groups.permissions']);
 
             $permissionName = $this->getPermissionBaseName($plugin).'.'.$permissionAction;
             if (! $plugin->checkUserPermission($user, $permissionName)) {
@@ -451,22 +594,26 @@ trait MiniAppControllerTrait
 
             $format = $request->get('format', 'json');
 
-            // Validate export format
-            $allowedFormats = ['json', 'csv', 'excel'];
+            // Validate export format. No plugin implements 'excel': allowing it got a 500, not a 400.
+            $allowedFormats = ['json', 'csv'];
             if (! in_array($format, $allowedFormats)) {
                 return $this->errorResponse('Invalid export format. Allowed formats: '.implode(', ', $allowedFormats), 400);
             }
 
-            // Exclude internal request attributes that should not be used as filters
-            $filters = $request->except(['format', 'partition_id', 'authenticated_user']);
+            // The client's filters, without the control keys and the server's own (the export set
+            // no _partition_context: a client's was the partition the export read)
+            $filters = $this->pluginListFilters($request, ['format']);
 
             // Add row limit to filters to prevent DoS via large exports
             $filters['_export_limit'] = ApiConstants::EXPORT_MAX_ROWS;
 
             $exportData = $plugin->$exportMethod($user, $filters, $format);
 
-            // Check if export was truncated
-            $rowCount = is_array($exportData) ? count($exportData) : 0;
+            // Check if export was truncated. Exports return ['format' => ..., 'data' => rows|csv];
+            // counting $exportData itself always gave 2 (its keys), so truncation never showed.
+            $rows = is_array($exportData) && array_key_exists('data', $exportData) ? $exportData['data'] : $exportData;
+            $rowCount = is_array($rows) ? count($rows)
+                : (is_string($rows) && $rows !== '' ? max(0, substr_count(rtrim($rows, "\n"), "\n")) : 0); // CSV: lines minus header
             $wasTruncated = $rowCount >= ApiConstants::EXPORT_MAX_ROWS;
 
             $response = [
@@ -480,6 +627,13 @@ trait MiniAppControllerTrait
             }
 
             return $this->successResponse($response);
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Export failed', ['plugin' => $plugin->getId(), 'error' => $e->getMessage()]);
 
@@ -490,6 +644,9 @@ trait MiniAppControllerTrait
     /**
      * Format item with relations for response
      * This ensures relations are properly included in the response
+     *
+     * @param  \Illuminate\Database\Eloquent\Model  $item
+     * @return array<string, mixed>
      */
     protected function formatItemWithRelations($item): array
     {
@@ -498,22 +655,37 @@ trait MiniAppControllerTrait
 
     /**
      * Standard statistics implementation
+     *
+     * @param  MiniAppBase<*>  $plugin
      */
-    protected function statisticsWithPlugin(Request $request, object $plugin, string $permissionAction = 'read'): JsonResponse
+    protected function statisticsWithPlugin(Request $request, MiniAppBase $plugin, string $permissionAction = 'read'): JsonResponse
     {
         try {
             $user = $this->getAuthenticatedUser($request);
 
-            $user->load('permissions', 'groups.permissions');
+            $user->load(['permissions', 'groups.permissions']);
 
             $permissionName = $this->getPermissionBaseName($plugin).'.'.$permissionAction;
             if (! $plugin->checkUserPermission($user, $permissionName)) {
                 return $this->errorResponse('Permission denied', 403);
             }
 
+            // getStatistics() is each plugin's own (MiniAppBase has none: news and invoices do
+            // not implement it); without one this was an Error, which the catch below misses.
+            if (! method_exists($plugin, 'getStatistics')) {
+                return $this->errorResponse('Statistics are not available for this app', 404);
+            }
+
             $stats = $plugin->getStatistics($user);
 
             return $this->successResponse(['statistics' => $stats]);
+        } catch (MalformedDataException $e) {
+            throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (HttpExceptionInterface $e) {
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
+            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+        } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Statistics failed', ['plugin' => $plugin->getId(), 'error' => $e->getMessage()]);
 

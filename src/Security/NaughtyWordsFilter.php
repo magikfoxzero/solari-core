@@ -26,9 +26,9 @@ class NaughtyWordsFilter
     protected array $naughtyWordsMap;
 
     /**
-     * Original word list for iteration
+     * Original word list for iteration (a list: every write is array_values() or an append)
      *
-     * @var array<string>
+     * @var list<string>
      */
     protected array $naughtyWords = [];
 
@@ -57,8 +57,11 @@ class NaughtyWordsFilter
     {
         // Use config() instead of env() for compatibility with config caching
         $configValue = config('security.naughty_words_list') ?? '';
+        if (! is_string($configValue)) {
+            throw new \InvalidArgumentException('Configuration value for key [security.naughty_words_list] must be a comma-separated string.');
+        }
 
-        if (empty($configValue)) {
+        if ($configValue === '' || $configValue === '0') {
             $this->naughtyWords = [];
 
             return;
@@ -87,14 +90,12 @@ class NaughtyWordsFilter
     /**
      * Handle an incoming request.
      *
-     * @return mixed
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
         // Check all input data for naughty words (including nested arrays)
-        $input = $request->all();
-
-        if ($this->checkInputForNaughtyWords($input, 0)) {
+        if ($this->checkInputForNaughtyWords($request->all(), 0)) {
             return response()->json([
                 'value' => false,
                 'result' => 'Your message contains inappropriate language. Please revise and try again.',
@@ -106,27 +107,24 @@ class NaughtyWordsFilter
     }
 
     /**
-     * Recursively check input for naughty words with depth limit.
+     * Recursively check input for naughty words with depth limit: every string in the request
+     * body (an array of any shape), nested arrays walked; other values are not text.
      *
-     * @param  mixed  $input
+     * @param  array<array-key, mixed>  $input
      * @param  int  $depth  Current recursion depth
      */
-    protected function checkInputForNaughtyWords($input, int $depth = 0): bool
+    protected function checkInputForNaughtyWords(array $input, int $depth = 0): bool
     {
-        // Prevent DoS through deeply nested arrays
-        if ($depth > self::MAX_RECURSION_DEPTH) {
+        // Prevent DoS through deeply nested arrays (the strings checked are the ones the old
+        // per-value walk checked: at most MAX_RECURSION_DEPTH levels down)
+        if ($depth >= self::MAX_RECURSION_DEPTH) {
             return false;
         }
 
-        if (is_string($input)) {
-            return $this->containsNaughtyWords($input);
-        }
-
-        if (is_array($input)) {
-            foreach ($input as $value) {
-                if ($this->checkInputForNaughtyWords($value, $depth + 1)) {
-                    return true;
-                }
+        foreach ($input as $value) {
+            if (is_string($value) ? $this->containsNaughtyWords($value)
+                : is_array($value) && $this->checkInputForNaughtyWords($value, $depth + 1)) {
+                return true;
             }
         }
 
@@ -212,6 +210,8 @@ class NaughtyWordsFilter
 
     /**
      * Get the current list of naughty words (for testing/debugging)
+     *
+     * @return list<string>
      */
     public function getNaughtyWords(): array
     {

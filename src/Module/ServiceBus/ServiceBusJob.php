@@ -12,6 +12,9 @@ class ServiceBusJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
+    /**
+     * @param  array<array-key, mixed>  $params
+     */
     public function __construct(
         public string $moduleId,
         public string $service,

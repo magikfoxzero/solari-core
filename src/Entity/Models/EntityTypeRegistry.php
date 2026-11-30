@@ -4,6 +4,7 @@ namespace NewSolari\Core\Entity\Models;
 
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 
 class EntityTypeRegistry extends Model
@@ -39,7 +40,7 @@ class EntityTypeRegistry extends Model
     /**
      * The attributes that are mass assignable.
      *
-     * @var array
+     * @var list<string>
      */
     protected $fillable = [
         'type_key',
@@ -60,7 +61,7 @@ class EntityTypeRegistry extends Model
     /**
      * The attributes that should be cast.
      *
-     * @var array
+     * @var array<string, string>
      */
     protected $casts = [
         'is_active' => 'boolean',
@@ -113,6 +114,9 @@ class EntityTypeRegistry extends Model
 
     /**
      * Scope a query to only include active entity types.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeActive(Builder $query): Builder
     {
@@ -121,6 +125,9 @@ class EntityTypeRegistry extends Model
 
     /**
      * Scope a query to only include system entity types.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeSystem(Builder $query): Builder
     {
@@ -129,6 +136,9 @@ class EntityTypeRegistry extends Model
 
     /**
      * Scope a query to only include custom (non-system) entity types.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeCustom(Builder $query): Builder
     {
@@ -137,6 +147,9 @@ class EntityTypeRegistry extends Model
 
     /**
      * Scope a query to filter by category.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeInCategory(Builder $query, string $category): Builder
     {
@@ -145,6 +158,9 @@ class EntityTypeRegistry extends Model
 
     /**
      * Scope a query to filter by plugin.
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
      */
     public function scopeForPlugin(Builder $query, string $pluginId): Builder
     {
@@ -168,7 +184,10 @@ class EntityTypeRegistry extends Model
             return null;
         }
 
-        return app($this->model_class);
+        // a registered class that is not a model has no instance to offer here
+        $instance = app($this->model_class);
+
+        return $instance instanceof Model ? $instance : null;
     }
 
     /**
@@ -214,8 +233,9 @@ class EntityTypeRegistry extends Model
      */
     public function setConfigValue(string $key, mixed $value): self
     {
+        // Arr::set(): data_set() on an array, typed (data_set's target is a by-reference mixed)
         $config = $this->config ?? [];
-        data_set($config, $key, $value);
+        Arr::set($config, $key, $value);
         $this->config = $config;
 
         return $this;
@@ -224,7 +244,7 @@ class EntityTypeRegistry extends Model
     /**
      * Get all active entity types (cached).
      *
-     * @return \Illuminate\Support\Collection
+     * @return \Illuminate\Database\Eloquent\Collection<int, self>
      */
     public static function getAllActive()
     {
@@ -238,7 +258,7 @@ class EntityTypeRegistry extends Model
     /**
      * Get all entity types grouped by category (cached).
      *
-     * @return \Illuminate\Support\Collection
+     * @return \Illuminate\Support\Collection<array-key, \Illuminate\Database\Eloquent\Collection<int, self>>
      */
     public static function getAllByCategory()
     {
@@ -252,7 +272,7 @@ class EntityTypeRegistry extends Model
     /**
      * Find an entity type by type key (cached).
      *
-     * @return static|null
+     * @return self|null from the cached getAllActive() (base-class instances)
      */
     public static function findByTypeKey(string $typeKey): ?self
     {
@@ -262,9 +282,34 @@ class EntityTypeRegistry extends Model
     }
 
     /**
+     * The model class for an entity type key that this app can actually load: the registry's
+     * class if it exists here, else the morph map the installed modules register.
+     *
+     * The registry alone is not enough: nothing has populated entity_type_registry since the
+     * migrations were consolidated, rows left from the monolith name App\Plugins\... classes
+     * that no longer exist, and each microservice installs only some modules. One function
+     * for MetaAppBase::resolveEntity(), InvestigationNode and EventPlanNode.
+     *
+     * An Eloquent model class (a registry row naming any other class is skipped), so callers can
+     * use `$class::find()` without checking it again.
+     *
+     * @return class-string<\Illuminate\Database\Eloquent\Model>|null
+     */
+    public static function resolveModelClass(string $typeKey): ?string
+    {
+        foreach ([static::findByTypeKey($typeKey)?->model_class, \Illuminate\Database\Eloquent\Relations\Relation::getMorphedModel($typeKey)] as $class) {
+            if (is_string($class) && $class !== '' && class_exists($class) && is_subclass_of($class, \Illuminate\Database\Eloquent\Model::class)) {
+                return $class;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Find an entity type by model class (cached).
      *
-     * @return static|null
+     * @return self|null from the cached getAllActive() (base-class instances)
      */
     public static function findByModelClass(string $modelClass): ?self
     {
@@ -276,7 +321,7 @@ class EntityTypeRegistry extends Model
     /**
      * Find an entity type by table name (cached).
      *
-     * @return static|null
+     * @return self|null from the cached getAllActive() (base-class instances)
      */
     public static function findByTableName(string $tableName): ?self
     {
@@ -288,11 +333,12 @@ class EntityTypeRegistry extends Model
     /**
      * Register a new entity type.
      *
+     * @param  array<string, mixed>  $attributes  column values ($fillable)
      * @return static
      */
     public static function register(array $attributes): self
     {
-        return static::create($attributes);
+        return static::query()->create($attributes);
     }
 
     /**

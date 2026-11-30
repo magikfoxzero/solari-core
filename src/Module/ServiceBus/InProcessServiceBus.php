@@ -7,6 +7,9 @@ use NewSolari\Core\Module\ModuleRegistry;
 
 class InProcessServiceBus implements ServiceBusInterface
 {
+    /**
+     * @param  array<array-key, mixed>  $params
+     */
     public function call(string $address, array $params = []): mixed
     {
         [$moduleId, $service, $method] = $this->parseAddress($address);
@@ -20,11 +23,17 @@ class InProcessServiceBus implements ServiceBusInterface
         return $instance->$method(...$params);
     }
 
+    /**
+     * @param  array<array-key, mixed>  $payload
+     */
     public function emit(string $event, array $payload = []): void
     {
         event($event, $payload);
     }
 
+    /**
+     * @param  array<array-key, mixed>  $params
+     */
     public function queue(string $address, array $params = []): void
     {
         [$moduleId, $service, $method] = $this->parseAddress($address);
@@ -36,6 +45,9 @@ class InProcessServiceBus implements ServiceBusInterface
         return app(ModuleRegistry::class)->isEnabled($moduleId);
     }
 
+    /**
+     * @return array{0: string, 1: string, 2: string} module, service, method
+     */
     protected function parseAddress(string $address): array
     {
         $parts = explode('.', $address, 3);

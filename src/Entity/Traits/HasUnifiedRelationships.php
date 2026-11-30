@@ -10,6 +10,8 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\DataOrigin;
 
 trait HasUnifiedRelationships
 {
@@ -61,6 +63,8 @@ trait HasUnifiedRelationships
 
     /**
      * Get all relationships where this entity is the source.
+     *
+     * @return MorphMany<EntityRelationship, $this>
      */
     public function relationshipsAsSource(): MorphMany
     {
@@ -75,6 +79,8 @@ trait HasUnifiedRelationships
 
     /**
      * Get all relationships where this entity is the target.
+     *
+     * @return MorphMany<EntityRelationship, $this>
      */
     public function relationshipsAsTarget(): MorphMany
     {
@@ -89,6 +95,8 @@ trait HasUnifiedRelationships
 
     /**
      * Get all relationships (both as source and target).
+     *
+     * @return \Illuminate\Database\Eloquent\Collection<int, EntityRelationship>
      */
     public function allRelationships(): Collection
     {
@@ -109,7 +117,8 @@ trait HasUnifiedRelationships
      * with the same relationship_type. If found, we return/update that existing record.
      *
      * @param  Model|string  $entity  Entity model or ID
-     * @param  array  $options  Additional options (priority, is_primary, etc.)
+     * @param  array<string, mixed>  $options  Additional options (priority, is_primary, etc.)
+     * @param  array<string, mixed>  $metadata
      */
     public function attachEntity(
         Model|string $entity,
@@ -217,7 +226,9 @@ trait HasUnifiedRelationships
                         'updated_by' => $createdBy,
                     ]);
 
-                    return $existingRelationship->fresh();
+                    // read under the row lock taken above: it cannot have been deleted
+                    return $existingRelationship->fresh()
+                        ?? throw new \LogicException("Relationship {$existingRelationship->record_id} vanished under its row lock");
                 } else {
                     // Create new relationship (single record, no inverse needed)
                     return EntityRelationship::create([
@@ -319,8 +330,9 @@ trait HasUnifiedRelationships
      * Sync entities for a specific relationship type.
      * BIDIRECTIONAL: Checks both directions when looking for existing relationships.
      *
-     * @param  array  $entities  Array of entity IDs or models
-     * @return array ['attached' => [], 'detached' => [], 'updated' => []]
+     * @param  array<Model|string>  $entities  Array of entity IDs or models
+     * @param  array<string, mixed>  $options
+     * @return array{attached: list<string>, detached: list<string>, updated: list<string>} ['attached' => [], 'detached' => [], 'updated' => []]
      */
     public function syncEntities(
         string $entityType,
@@ -356,20 +368,29 @@ trait HasUnifiedRelationships
             ->get();
 
         // Build a map of existing relationships by "the other entity's ID"
-        $existing = collect();
+        $existing = [];
         foreach ($existingRelationships as $rel) {
             // Determine the "other" entity ID (the one that's not this entity)
             $otherId = ($rel->source_id === $sourceId) ? $rel->target_id : $rel->source_id;
             $existing[$otherId] = $rel;
         }
 
-        // Normalize entities to IDs
-        $entityIds = collect($entities)->map(function ($entity) {
-            return $entity instanceof Model ? $entity->getKey() : $entity;
-        })->all();
+        // Normalize entities to IDs (a record's key is its record_id, a string)
+        $entityIds = [];
+        foreach ($entities as $entity) {
+            $id = $entity instanceof Model ? $entity->getKey() : $entity;
+            if (! is_string($id)) {
+                throw new \InvalidArgumentException('syncEntities() takes records or record ids; a record without a string key was given');
+            }
+            $entityIds[] = $id;
+        }
+
+        // The metadata to set: the caller's (request) data, an object. A list or another type
+        // is the client's error (422), as the attach would have stored it unchecked.
+        $metadata = ArrayShape::objectOrNull($options, 'metadata', DataOrigin::Input) ?? [];
 
         // Determine what to attach, update, and detach
-        $existingIds = $existing->keys()->all();
+        $existingIds = array_keys($existing);
         $toAttach = array_diff($entityIds, $existingIds);
         $toDetach = array_diff($existingIds, $entityIds);
         $toUpdate = array_intersect($entityIds, $existingIds);
@@ -379,18 +400,18 @@ trait HasUnifiedRelationships
             $relationship = $this->attachEntity(
                 $entityId,
                 $relationshipType,
-                $options['metadata'] ?? [],
+                $metadata,
                 array_merge($options, ['target_type' => $entityType])
             );
             $results['attached'][] = $relationship->record_id;
         }
 
         // Update existing relationships if metadata provided
-        if (! empty($options['metadata'])) {
+        if ($metadata !== []) {
             foreach ($toUpdate as $entityId) {
                 $relationship = $existing[$entityId];
                 $relationship->update([
-                    'metadata' => $options['metadata'],
+                    'metadata' => $metadata,
                     'updated_by' => Auth::id() ?? $relationship->created_by,
                 ]);
                 $results['updated'][] = $relationship->record_id;
@@ -454,6 +475,8 @@ trait HasUnifiedRelationships
 
     /**
      * Get all related entities of a specific type.
+     *
+     * @return Collection<int, Model>
      */
     public function getRelatedEntities(string $entityType, ?string $relationshipType = null): Collection
     {
@@ -471,6 +494,8 @@ trait HasUnifiedRelationships
 
     /**
      * Get relationship metadata for a specific entity.
+     *
+     * @return array<string, mixed>|null
      */
     public function getRelationshipMetadata(Model|string $entity, string $relationshipType): ?array
     {
@@ -486,11 +511,17 @@ trait HasUnifiedRelationships
 
         $relationship = $query->first();
 
-        return $relationship ? $relationship->metadata : null;
+        // stored metadata is an object (attachEntity() takes array<string, mixed>); a list is our
+        // own malformed data, a logged 500
+        return $relationship?->metadata === null
+            ? null
+            : ArrayShape::asObject($relationship->metadata, DataOrigin::Internal, 'metadata');
     }
 
     /**
      * Update relationship metadata.
+     *
+     * @param  array<string, mixed>  $metadata
      */
     public function updateRelationshipMetadata(Model|string $entity, string $relationshipType, array $metadata): bool
     {
@@ -548,6 +579,8 @@ trait HasUnifiedRelationships
 
     /**
      * Get relationships grouped by type.
+     *
+     * @return Collection<array-key, \Illuminate\Database\Eloquent\Collection<int, EntityRelationship>>
      */
     public function getRelationshipsByType(): Collection
     {
@@ -561,12 +594,16 @@ trait HasUnifiedRelationships
 
     /**
      * Get count of relationships by type.
+     *
+     * @return Collection<array-key, int> count per relationship type
      */
     public function getRelationshipCounts(): Collection
     {
+        // count(*) comes back as the driver's integer or numeric string: as an int
         return $this->relationshipsAsSource()
             ->select('relationship_type', DB::raw('count(*) as count'))
             ->groupBy('relationship_type')
-            ->pluck('count', 'relationship_type');
+            ->pluck('count', 'relationship_type')
+            ->map(fn ($count): int => is_numeric($count) ? (int) $count : 0);
     }
 }

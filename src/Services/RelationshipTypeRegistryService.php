@@ -5,6 +5,7 @@ namespace NewSolari\Core\Services;
 use NewSolari\Core\Entity\Models\RelationshipTypeRegistry;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Log;
 
 class RelationshipTypeRegistryService
@@ -12,7 +13,7 @@ class RelationshipTypeRegistryService
     /**
      * Register a new relationship type.
      *
-     * @param  array  $options  Additional options
+     * @param  array<string, mixed>  $options  Additional options
      */
     public function register(
         string $typeKey,
@@ -68,11 +69,14 @@ class RelationshipTypeRegistryService
             throw new \Exception("Relationship type not found: {$typeKey}");
         }
 
-        return $relationshipType->unregister();
+        // Model::delete(): null when there was no row to delete, which is not a deletion
+        return $relationshipType->unregister() === true;
     }
 
     /**
      * Get all registered relationship types.
+     *
+     * @return Collection<int, RelationshipTypeRegistry>
      */
     public function getAll(bool $activeOnly = true): Collection
     {
@@ -83,6 +87,8 @@ class RelationshipTypeRegistryService
 
     /**
      * Get relationship types grouped by category.
+     *
+     * @return Collection<array-key, \Illuminate\Database\Eloquent\Collection<int, RelationshipTypeRegistry>>
      */
     public function getAllByCategory(): Collection
     {
@@ -117,12 +123,15 @@ class RelationshipTypeRegistryService
 
     /**
      * Get the metadata schema for a relationship type.
+     *
+     * @return array<string, mixed>|null
      */
     public function getMetadataSchema(string $typeKey): ?array
     {
         $type = RelationshipTypeRegistry::findByTypeKey($typeKey);
 
-        return $type?->metadata_schema;
+        // the model reads its JSON column as a schema object (a malformed one is a logged 500)
+        return $type?->getMetadataSchema();
     }
 
     /**
@@ -132,7 +141,7 @@ class RelationshipTypeRegistryService
     {
         $type = RelationshipTypeRegistry::findByTypeKey($typeKey);
 
-        return $type?->allows_duplicates ?? false;
+        return $type->allows_duplicates ?? false;
     }
 
     /**
@@ -142,7 +151,7 @@ class RelationshipTypeRegistryService
     {
         $type = RelationshipTypeRegistry::findByTypeKey($typeKey);
 
-        return $type?->requires_metadata ?? false;
+        return $type->requires_metadata ?? false;
     }
 
     /**
@@ -158,6 +167,7 @@ class RelationshipTypeRegistryService
     /**
      * Validate metadata against a relationship type's schema.
      *
+     * @param  array<string, mixed>  $metadata
      * @throws \Illuminate\Validation\ValidationException
      */
     public function validateMetadata(string $typeKey, array $metadata): bool
@@ -205,6 +215,8 @@ class RelationshipTypeRegistryService
 
     /**
      * Update relationship type configuration.
+     *
+     * @param  array<string, mixed>  $config
      */
     public function updateConfig(string $typeKey, array $config): bool
     {
@@ -233,6 +245,8 @@ class RelationshipTypeRegistryService
 
     /**
      * Get all relationship types for a plugin.
+     *
+     * @return Collection<int, RelationshipTypeRegistry>
      */
     public function getForPlugin(string $pluginId): Collection
     {
@@ -241,6 +255,8 @@ class RelationshipTypeRegistryService
 
     /**
      * Get relationship types in a specific category.
+     *
+     * @return Collection<int, RelationshipTypeRegistry>
      */
     public function getByCategory(string $category): Collection
     {
@@ -250,30 +266,29 @@ class RelationshipTypeRegistryService
     /**
      * Bulk register relationship types (useful for plugin installation).
      *
-     * @param  array  $types  Array of type definitions
-     * @return Collection Collection of created RelationshipTypeRegistry models
+     * @param  list<array{type_key: string, category: string, display_name: string, options?: array<string, mixed>}>  $types  Array of type definitions
+     * @return Collection<int, RelationshipTypeRegistry> Collection of created RelationshipTypeRegistry models
      */
     public function bulkRegister(array $types): Collection
     {
-        $registered = collect();
+        $registered = [];
 
         foreach ($types as $typeData) {
             try {
-                $relType = $this->register(
+                $registered[] = $this->register(
                     $typeData['type_key'],
                     $typeData['category'],
                     $typeData['display_name'],
                     $typeData['options'] ?? []
                 );
-                $registered->push($relType);
             } catch (\Exception $e) {
                 Log::error('Failed to register relationship type: '.$e->getMessage(), [
-                    'type_key' => $typeData['type_key'] ?? 'unknown',
+                    'type_key' => $typeData['type_key'],
                 ]);
             }
         }
 
-        return $registered;
+        return collect($registered);
     }
 
     /**
@@ -308,10 +323,30 @@ class RelationshipTypeRegistryService
 
     /**
      * Get available categories.
+     *
+     * @return array<string, string>
      */
     public function getCategories(): array
     {
-        return config('relationships.categories', [
+        $categories = [];
+        foreach ($this->configuredCategories() as $key => $label) {
+            if (! is_string($key) || ! is_string($label)) {
+                throw new \InvalidArgumentException('Configuration value for key [relationships.categories] must map category keys to labels.');
+            }
+            $categories[$key] = $label;
+        }
+
+        return $categories;
+    }
+
+    /**
+     * relationships.categories as configured (config/relationships.php), unchecked.
+     *
+     * @return array<array-key, mixed>
+     */
+    private function configuredCategories(): array
+    {
+        return Config::array('relationships.categories', [
             'classification' => 'Classification (Tags, Categories)',
             'participation' => 'Participation (People, Groups)',
             'membership' => 'Membership (Groups, Organizations)',

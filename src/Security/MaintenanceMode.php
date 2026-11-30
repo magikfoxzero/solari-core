@@ -32,7 +32,7 @@ class MaintenanceMode
     /**
      * Default retry-after time in seconds
      */
-    protected const DEFAULT_RETRY_AFTER = 300;
+    public const DEFAULT_RETRY_AFTER = 300; // public: ApiExceptionRenderer's maintenance 503 uses it too
 
     /**
      * Paths that should always bypass maintenance mode.
@@ -48,7 +48,7 @@ class MaintenanceMode
     /**
      * Handle an incoming request.
      *
-     * @return mixed
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -68,12 +68,14 @@ class MaintenanceMode
             }
 
             // Allow certain IPs to bypass maintenance mode
-            $allowedIps = array_filter(explode(',', config('app.maintenance_bypass_ips', '')));
+            $bypassIps = config('app.maintenance_bypass_ips', '');
+            $allowedIps = is_string($bypassIps) ? array_filter(explode(',', $bypassIps)) : [];
             $clientIp = $request->ip();
 
             if (empty($allowedIps) || ! in_array($clientIp, $allowedIps)) {
                 $data = self::getState();
-                $retryAfter = $data['retry'] ?? self::DEFAULT_RETRY_AFTER;
+                // getState() calls it retry_after ($data['retry'] was always unset: every 503 said 300)
+                $retryAfter = $data['retry_after'] ?? self::DEFAULT_RETRY_AFTER;
                 $message = $data['message'] ?? self::DEFAULT_MESSAGE;
 
                 $response = response()->json([
@@ -112,8 +114,12 @@ class MaintenanceMode
         // Store additional data (message) in the down file
         // Laravel stores JSON in storage/framework/down
         $downFilePath = storage_path(self::DOWN_FILE_PATH);
-        if (file_exists($downFilePath)) {
-            $data = json_decode(file_get_contents($downFilePath), true) ?? [];
+        // unreadable (false): leave Laravel's down file alone rather than replace it (and its
+        // bypass secret) with only these two keys
+        $contents = file_exists($downFilePath) ? file_get_contents($downFilePath) : false;
+        if ($contents !== false) {
+            $decoded = json_decode($contents, true);
+            $data = is_array($decoded) ? $decoded : [];
             $data['message'] = $message;
             $data['started_at'] = now()->toIso8601String();
             file_put_contents($downFilePath, json_encode($data, JSON_PRETTY_PRINT));
@@ -139,7 +145,10 @@ class MaintenanceMode
     /**
      * Get current maintenance mode state.
      *
-     * @return array|null Returns state data or null if not in maintenance
+     * The down file is ours (artisan down writes retry as int|null and secret as string|null;
+     * enable() adds message and started_at): a value of another type reads as its default.
+     *
+     * @return array{enabled: true, message: string, retry_after: int, started_at: string|int|null, secret?: string|null}|null  state data, or null if not in maintenance
      */
     public static function getState(): ?array
     {
@@ -148,15 +157,18 @@ class MaintenanceMode
         }
 
         $downFilePath = storage_path(self::DOWN_FILE_PATH);
-        if (file_exists($downFilePath)) {
-            $data = json_decode(file_get_contents($downFilePath), true);
-            if ($data) {
+        $contents = file_exists($downFilePath) ? file_get_contents($downFilePath) : false;
+        if ($contents !== false) {
+            $data = json_decode($contents, true);
+            if (is_array($data) && $data !== []) {
+                $startedAt = $data['started_at'] ?? $data['time'] ?? null;
+
                 return [
                     'enabled' => true,
-                    'message' => $data['message'] ?? self::DEFAULT_MESSAGE,
-                    'retry_after' => $data['retry'] ?? self::DEFAULT_RETRY_AFTER,
-                    'started_at' => $data['started_at'] ?? $data['time'] ?? null,
-                    'secret' => $data['secret'] ?? null,
+                    'message' => is_string($data['message'] ?? null) ? $data['message'] : self::DEFAULT_MESSAGE,
+                    'retry_after' => is_int($data['retry'] ?? null) ? $data['retry'] : self::DEFAULT_RETRY_AFTER,
+                    'started_at' => is_string($startedAt) || is_int($startedAt) ? $startedAt : null,
+                    'secret' => is_string($data['secret'] ?? null) ? $data['secret'] : null,
                 ];
             }
         }

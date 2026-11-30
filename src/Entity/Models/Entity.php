@@ -9,7 +9,7 @@ class Entity extends BaseEntity
     /**
      * The attributes that are mass assignable.
      *
-     * @var array
+     * @var list<string>
      */
     protected $fillable = [
         'record_id',
@@ -24,7 +24,7 @@ class Entity extends BaseEntity
     /**
      * The validation rules for the entity.
      *
-     * @var array
+     * @var array<string, string>
      */
     protected $validations = [
         'name' => 'required|string|max:255',
@@ -35,11 +35,13 @@ class Entity extends BaseEntity
 
     /**
      * Get the partition that owns the entity.
+     *
+     * @return \Illuminate\Database\Eloquent\Relations\BelongsTo<\Illuminate\Database\Eloquent\Model, $this>
      */
     public function partition()
     {
         return $this->belongsTo(
-            app('identity.partition_model'),
+            \NewSolari\Core\Support\IdentityModels::partition(),
             'partition_id',
             'record_id'
         );

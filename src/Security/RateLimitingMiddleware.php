@@ -3,20 +3,25 @@
 namespace NewSolari\Core\Security;
 
 use Closure;
-use Illuminate\Cache\RateLimiter;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Log;
+use NewSolari\Core\Support\UserRateLimit;
 use Symfony\Component\HttpFoundation\Response;
 
+/**
+ * The global limit every app runs on every request: per user and path (else route and IP, else
+ * IP), ratelimits.global.max_attempts per decay_minutes.
+ *
+ * A request is counted first, atomically, in its window's bucket, and refused when that count is
+ * over the limit (UserRateLimit::count). It used to check, then count (tooManyAttempts(), then
+ * RateLimiter::hit()): requests in parallel all passed the check before any was counted (a limit
+ * of 1 let 2 through), and hit() could leave its counter without a TTL when the counter expired
+ * between its add() and INCR, so later windows started part used (verification/smt m6). Windows
+ * follow the clock (UserRateLimit); a refused request is counted too, which prolongs nothing.
+ */
 class RateLimitingMiddleware
 {
-    /**
-     * The rate limiter instance.
-     *
-     * @var \Illuminate\Cache\RateLimiter
-     */
-    protected $limiter;
-
     /**
      * The maximum number of attempts allowed.
      *
@@ -36,20 +41,20 @@ class RateLimitingMiddleware
      *
      * @return void
      */
-    public function __construct(RateLimiter $limiter)
+    public function __construct()
     {
-        $this->limiter = $limiter;
-
         // Validate and sanitize rate limit config values
-        // Must be positive integers within reasonable bounds
-        $maxAttempts = (int) config('ratelimits.global.max_attempts', 200);
-        $decayMinutes = (int) config('ratelimits.global.decay_minutes', 1);
+        // Must be positive integers within reasonable bounds. Every app's config/ratelimits.php
+        // casts them (or the core package's merged defaults apply): a value of another type is a
+        // misconfiguration, which Config::integer() reports instead of `(int)` turning it into 0.
+        $maxAttempts = Config::integer('ratelimits.global.max_attempts', 200);
+        $decayMinutes = Config::integer('ratelimits.global.decay_minutes', 1);
 
         // Define bounds from config (prevents misconfiguration from causing security issues)
-        $minAttempts = (int) config('ratelimits.global.min_attempts', 10);
-        $maxAttemptsLimit = (int) config('ratelimits.global.max_attempts_limit', 10000);
-        $minDecay = (int) config('ratelimits.global.min_decay', 1);
-        $maxDecay = (int) config('ratelimits.global.max_decay', 60);
+        $minAttempts = Config::integer('ratelimits.global.min_attempts', 10);
+        $maxAttemptsLimit = Config::integer('ratelimits.global.max_attempts_limit', 10000);
+        $minDecay = Config::integer('ratelimits.global.min_decay', 1);
+        $maxDecay = Config::integer('ratelimits.global.max_decay', 60);
 
         // Clamp values within bounds to prevent bypass (too high) or DoS (too low)
         $this->maxAttempts = max($minAttempts, min($maxAttempts, $maxAttemptsLimit));
@@ -70,24 +75,23 @@ class RateLimitingMiddleware
     /**
      * Handle an incoming request.
      *
-     * @return mixed
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
         $key = $this->resolveRequestSignature($request);
 
+        // counted first (this request included), then compared: see the class comment
+        [$hits, $retryAfter] = UserRateLimit::count($key, $this->decayMinutes * 60);
+
         Log::debug('Rate limiting check', [
             'key' => $key,
             'ip' => $request->ip(),
             'path' => $request->path(),
-            'attempts' => $this->limiter->attempts($key),
+            'attempts' => $hits,
         ]);
 
-        // IMPORTANT: Check BEFORE incrementing to prevent race condition
-        // This ensures we don't allow an extra request when limit is reached
-        if ($this->limiter->tooManyAttempts($key, $this->maxAttempts)) {
-            $retryAfter = $this->limiter->availableIn($key);
-
+        if ($hits > $this->maxAttempts) {
             Log::warning('Rate limit exceeded', [
                 'key' => $key,
                 'ip' => $request->ip(),
@@ -113,15 +117,12 @@ class RateLimitingMiddleware
             );
         }
 
-        // Increment the counter after checking (not before)
-        $this->limiter->hit($key, $this->decayMinutes * 60);
-
         $response = $next($request);
 
         return $this->addHeaders(
             $response,
             $this->maxAttempts,
-            $this->calculateRemainingAttempts($key)
+            $this->calculateRemainingAttempts($hits)
         );
     }
 
@@ -132,25 +133,27 @@ class RateLimitingMiddleware
      */
     protected function resolveRequestSignature($request): string
     {
-        if ($user = $request->user()) {
-            return sha1($user->getAuthIdentifier().'|'.$request->path());
+        // the user's id (a record id; an auth identifier that is no string or int identifies
+        // nobody, and the request is counted by route and IP below)
+        $userId = $request->user()?->getAuthIdentifier();
+        if (is_string($userId) || is_int($userId)) {
+            return sha1($userId.'|'.$request->path());
         }
 
         if ($route = $request->route()) {
             return sha1($route->getDomain().'|'.$route->uri().'|'.$request->ip());
         }
 
-        return sha1($request->ip());
+        // no client address (no REMOTE_ADDR): those requests share one bucket, as sha1(null) gave
+        return sha1($request->ip() ?? '');
     }
 
     /**
-     * Calculate the number of remaining attempts.
-     *
-     * @param  string  $key
+     * The attempts left in the window after this request ($hits: its place in the window's count).
      */
-    protected function calculateRemainingAttempts($key): int
+    protected function calculateRemainingAttempts(int $hits): int
     {
-        return max(0, $this->maxAttempts - $this->limiter->attempts($key));
+        return max(0, $this->maxAttempts - $hits);
     }
 
     /**

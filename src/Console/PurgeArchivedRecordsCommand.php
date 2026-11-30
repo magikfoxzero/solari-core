@@ -46,7 +46,9 @@ class PurgeArchivedRecordsCommand extends Command
         $isDryRun = $this->option('dry-run');
         $specificTable = $this->option('table');
         $ignoreRetention = $this->option('ignore-retention');
+        // an int, or null when ARCHIVE_PURGE_DAYS is unset (config/archive.php)
         $purgeDays = config('archive.archive_purge_days');
+        $purgeDays = is_int($purgeDays) ? $purgeDays : null;
 
         $this->info('Purge Archived Records');
         $this->info('======================');

@@ -26,5 +26,9 @@ interface AuthorizationServiceContract
 
     public function authorizeEntity(IdentityUserContract $user, string $action, Model $entity): bool;
 
+    /**
+     * @param  \Illuminate\Database\Eloquent\Builder<covariant \Illuminate\Database\Eloquent\Model>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<covariant \Illuminate\Database\Eloquent\Model>
+     */
     public function scopeAccessible($query, IdentityUserContract $user, bool $includePublic = true, bool $includeShared = true): Builder;
 }

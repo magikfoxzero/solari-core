@@ -4,6 +4,12 @@ namespace NewSolari\Core\Plugin;
 
 use NewSolari\Core\Contracts\IdentityPartitionContract;
 use NewSolari\Core\Contracts\IdentityUserContract;
+use NewSolari\Core\Http\PartitionContext;
+use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Support\DataOrigin;
+use NewSolari\Core\Support\Json;
+use NewSolari\Core\Support\MalformedDataException;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
@@ -12,36 +18,77 @@ abstract class PluginBase implements PluginInterface
 {
     /**
      * Plugin metadata
+     *
+     * @var string
      */
-    protected $pluginId;
+    protected $pluginId = 'base-plugin';
 
-    protected $pluginName;
+    /**
+     * @var string
+     */
+    protected $pluginName = 'Base Plugin';
 
-    protected $pluginType;
+    /**
+     * @var string
+     */
+    protected $pluginType = 'base';
 
+    /**
+     * @var string
+     */
     protected $version = '1.0.0';
 
+    /**
+     * @var string
+     */
     protected $description = '';
 
+    /**
+     * @var string
+     */
     protected $author = 'WebOS Team';
 
+    /**
+     * @var list<string>
+     */
     protected $dependencies = [];
 
+    /**
+     * @var list<string>
+     */
     protected $permissions = [];
 
+    /**
+     * @var list<string>
+     */
     protected $routes = [];
 
+    /**
+     * @var array<string, list<string>>
+     */
     protected $database = [
         'migrations' => [],
         'models' => [],
     ];
 
+    /**
+     * @var array<string, mixed>
+     */
     protected $config = [];
 
+    /**
+     * @var bool
+     */
     protected $isEnabled = true;
 
+    /**
+     * @var string
+     */
     protected $cacheKey;
 
+    /**
+     * @var int
+     */
     protected $cacheTTL = 3600; // 1 hour
 
     /**
@@ -49,15 +96,48 @@ abstract class PluginBase implements PluginInterface
      */
     public function __construct()
     {
-        // Initialize basic properties first
-        $this->pluginId = $this->pluginId ?? 'base-plugin';
-        $this->pluginName = $this->pluginName ?? 'Base Plugin';
-        $this->pluginType = $this->pluginType ?? 'base';
-        $this->version = $this->version ?? '1.0.0';
-
-        // Now set up cache and config
+        // The metadata defaults ('base-plugin', ...) are the property defaults above; a plugin
+        // overrides them by redeclaring the property.
         $this->cacheKey = 'plugin_'.$this->pluginId.'_config';
         $this->initializeConfig();
+    }
+
+    /**
+     * The partition a new record is stored in. The server decides, never the client's data:
+     *
+     *  - in a request, the partition the authenticating middleware established for it
+     *    (PartitionContext::validated(): the member's own or selected partition, checked; the
+     *    partition a system user selected), whatever partition the data names. The data's
+     *    partition_id was taken before (MiniAppBase::validateData(), MetaAppBase): from the
+     *    client (storeWithPlugin() passed $request->all(), a FormRequest that validates
+     *    partition_id passed it on), or the user's HOME partition that plugins put in, so a
+     *    system user working in another partition stored records in their own;
+     *  - without one (console, queue, a system user who selected no partition), $named - the
+     *    partition a server-side caller names - under targetPartition()'s rule.
+     */
+    protected function storedPartition(IdentityUserContract $user, ?string $named): ?string
+    {
+        return PartitionContext::validated(request()) ?? $this->targetPartition($user, $named);
+    }
+
+    /**
+     * $requested, the partition a caller names, else the user's home partition. Only a system user
+     * works outside their home partition (AuthenticationMiddleware refuses anyone else's request
+     * for another one), so another partition for anyone else is refused (403), not trusted.
+     * blocknotes, tasks, folders, places, reference-materials, budgets, people, entities and news
+     * override it with the same rule (their own message).
+     */
+    protected function targetPartition(IdentityUserContract $user, ?string $requested): ?string
+    {
+        $home = $user->getPartitionId();
+        if ($requested === null || $requested === '' || $requested === $home) {
+            return $home;
+        }
+        if (! $user->isSystemUser()) {
+            throw new AccessDeniedHttpException('Permission denied: cannot create records in another partition');
+        }
+
+        return $requested;
     }
 
     /**
@@ -65,11 +145,17 @@ abstract class PluginBase implements PluginInterface
      */
     protected function initializeConfig(): void
     {
-        // Load from cache if available
-        if (Cache::has($this->cacheKey)) {
-            $this->config = Cache::get($this->cacheKey);
+        // Load from cache if available: a settings map; a value of any other shape (another
+        // release's, another app's) is a miss and the defaults are cached again
+        $cached = Cache::get($this->cacheKey);
+        if (is_array($cached)) {
+            try {
+                $this->config = ArrayShape::asObject($cached, DataOrigin::Internal, $this->cacheKey);
 
-            return;
+                return;
+            } catch (MalformedDataException) {
+                // fall through: rebuilt below
+            }
         }
 
         // Load default configuration
@@ -81,6 +167,8 @@ abstract class PluginBase implements PluginInterface
 
     /**
      * Get default configuration
+     *
+     * @return array<string, mixed>
      */
     protected function getDefaultConfig(): array
     {
@@ -134,6 +222,8 @@ abstract class PluginBase implements PluginInterface
 
     /**
      * Get plugin dependencies
+     *
+     * @return list<string>
      */
     public function getDependencies(): array
     {
@@ -142,6 +232,8 @@ abstract class PluginBase implements PluginInterface
 
     /**
      * Get required permissions
+     *
+     * @return list<string>
      */
     public function getPermissions(): array
     {
@@ -150,6 +242,8 @@ abstract class PluginBase implements PluginInterface
 
     /**
      * Get plugin routes
+     *
+     * @return list<string>
      */
     public function getRoutes(): array
     {
@@ -194,6 +288,8 @@ abstract class PluginBase implements PluginInterface
 
     /**
      * Get plugin configuration
+     *
+     * @return array<string, mixed>
      */
     public function getConfig(): array
     {
@@ -262,12 +358,51 @@ abstract class PluginBase implements PluginInterface
      */
     public function checkUserPermission(IdentityUserContract $user, string $permission): bool
     {
-        if ($user->is_system_user) {
+        if ($user->isSystemUser()) {
+            return true;
+        }
+
+        // Partition admins bypass permission checks in their own partition
+        // (mirrors CheckPermission middleware Tier 2 behavior).
+        // Note: isPartitionAdmin() without args defaults to the user's home partition.
+        // This is safe because multi-partition access is system-admin-only.
+        if ($user->isPartitionAdmin()) {
             return true;
         }
 
         // Check if user has the specific permission
         return $user->hasPermission($permission);
+    }
+
+    /**
+     * May the user read folder $folderId (a `?folder_id=` list filter)? The folders table, read
+     * by name, with RecordAccess's row rules: system user; else a live (not deleted) folder of
+     * the request's partition that they administer, own, that is public or shared with them
+     * (under the folder morph class).
+     *
+     * This used the folders package's Folder model, which core and most module services do not
+     * install: every mini-app's `GET /api/<app>?folder_id=...` outside the folders service
+     * answered 500 `Class "NewSolari\Folders\Models\Folder" not found` (2026-11-29).
+     */
+    protected function canReadFolderRow(string $folderId, IdentityUserContract $user, ?string $partitionId): bool
+    {
+        if ($folderId === '') {
+            return false;
+        }
+
+        try {
+            $query = \Illuminate\Support\Facades\DB::table('folders')
+                ->where('record_id', $folderId)
+                ->where('deleted', false);
+            if (! $user->isSystemUser()) {
+                $query->where('partition_id', $partitionId);
+            }
+            $row = $query->first();
+        } catch (\Illuminate\Database\QueryException) {
+            return false; // no folders table in this database: no folder to filter by
+        }
+
+        return $row !== null && \NewSolari\Core\Security\RecordAccess::canReadRow($row, ['folder', 'folders'], $user);
     }
 
     /**
@@ -282,6 +417,8 @@ abstract class PluginBase implements PluginInterface
 
     /**
      * Get plugin manifest data
+     *
+     * @return array{id: string, name: string, type: string, version: string, description: string, author: string, dependencies: list<string>, permissions: list<string>, routes: list<string>, database: array<string, list<string>>, enabled: bool}
      */
     public function getManifest(): array
     {
@@ -303,6 +440,7 @@ abstract class PluginBase implements PluginInterface
     /**
      * Load plugin from manifest file
      *
+     * @return array<string, mixed>
      * @throws \Exception
      */
     protected function loadManifest(string $manifestPath): array
@@ -311,13 +449,8 @@ abstract class PluginBase implements PluginInterface
             throw new \Exception('Plugin manifest file not found: '.$manifestPath);
         }
 
-        $manifestContent = File::get($manifestPath);
-        $manifestData = json_decode($manifestContent, true);
-
-        if (json_last_error() !== JSON_ERROR_NONE) {
-            throw new \Exception('Invalid JSON in plugin manifest: '.json_last_error_msg());
-        }
-
-        return $manifestData;
+        // a JSON object (invalid JSON, or a list or scalar - which json_last_error() let through
+        // as the "manifest" - is a MalformedDataException naming it, our file: a logged 500)
+        return Json::decodeObject(File::get($manifestPath), DataOrigin::Internal);
     }
 }

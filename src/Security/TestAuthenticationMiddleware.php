@@ -11,7 +11,7 @@ class TestAuthenticationMiddleware
     /**
      * Handle an incoming request.
      *
-     * @return mixed
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -29,16 +29,19 @@ class TestAuthenticationMiddleware
 
         // Check for user ID in headers (safe alternative to serialization)
         $testUserId = $request->header('X-Test-User-Id');
-        $partitionId = $request->header('X-Partition-ID') ?? $request->header('X-Partition') ?? $request->header('x-partition');
+        // The headers' one partition; none when they disagree (AuthenticationMiddleware then
+        // refuses the request with 400, as it does in production).
+        $headerPartitions = \NewSolari\Core\Http\PartitionContext::headerValues($request);
+        $partitionId = count($headerPartitions) === 1 ? $headerPartitions[0] : null;
 
-        if ($testUserId) {
+        if (is_string($testUserId) && $testUserId !== '') {
             // Look up the user by ID without partition scope
             // This is necessary because the X-Partition-ID header might specify a different
             // partition than the user belongs to (e.g., system user accessing other partitions)
-            $userModel = app('identity.user_model');
+            $userModel = \NewSolari\Core\Support\IdentityModels::user();
             $user = $userModel::withoutGlobalScope('partition')->find($testUserId);
 
-            if ($user) {
+            if ($user instanceof \Illuminate\Contracts\Auth\Authenticatable) {
                 // Store the user object directly in the request attributes
                 $request->attributes->set('authenticated_user', $user);
 

@@ -5,26 +5,52 @@ namespace NewSolari\Core\Entity;
 use NewSolari\Core\Entity\Traits\BelongsToPartition;
 use NewSolari\Core\Entity\Traits\SoftDeleteCascade;
 use NewSolari\Core\Entity\Traits\SoftDeletes;
+use NewSolari\Core\Entity\Traits\StoresDatesInAppTimezone;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
+/**
+ * createWithValidation() and BelongsToPartition::bootBelongsToPartition() call `new static`:
+ * every entity must stay constructible as Eloquent's Model is, with `(array $attributes = [])`.
+ * PHPStan checks each subclass constructor against that (the tag below), instead of trusting it.
+ *
+ * The columns every entity table has, so code that holds "some entity" reads them as typed
+ * attributes. Only these two: tests/Unit/Entity/BaseEntityCommonColumnsTest checks every concrete
+ * subclass in every package against this list (column present, not nullable). partition_id and
+ * created_by are not on it — 12 entity tables have no partition_id (child records that belong to
+ * their parent's partition: PersonEmail, TaskChecklist, FileVersion, ...; identity_partitions
+ * itself), several allow null, and 45 have no created_by — so they are read through
+ * partitionIdOrNull() / createdByOrNull(), whose null the caller must handle.
+ *
+ * @property string $record_id the primary key
+ * @property bool $deleted the soft-delete flag (SoftDeletes casts it to boolean)
+ *
+ * @phpstan-consistent-constructor
+ */
 abstract class BaseEntity extends Model
 {
     use SoftDeletes, SoftDeleteCascade, BelongsToPartition;
+
+    // Date-times are stored as the instant they name ('...-06:00' and Carbons in other zones are
+    // converted to the app timezone; Eloquent kept their wall-clock): fromDateTime(). This
+    // class's setAttribute() overrides the trait's, so it calls calendarDateAsWritten() itself.
+    use StoresDatesInAppTimezone;
+
     /**
      * The attributes that should be encrypted.
      *
-     * @var array
+     * @var list<string>
      */
     protected $encrypted = [];
 
     /**
-     * The validation rules for the entity.
+     * The validation rules for the entity: attribute => rule string, a rule object, or a list of
+     * rules (strings and rule objects).
      *
-     * @var array
+     * @var array<string, string|object|list<string|object>>
      */
     protected $validations = [];
 
@@ -65,9 +91,9 @@ abstract class BaseEntity extends Model
 
         // Automatically generate UUID for record_id if not set
         static::creating(function ($model) {
+            // getKeyName() is a string (Eloquent has no composite keys; no entity overrides it)
             $keyName = $model->getKeyName();
-            // Only auto-generate UUID for single primary keys, not composite keys
-            if (is_string($keyName) && empty($model->{$keyName})) {
+            if (empty($model->{$keyName})) {
                 $model->{$keyName} = (string) Str::uuid();
             }
         });
@@ -76,6 +102,7 @@ abstract class BaseEntity extends Model
     /**
      * Create a new entity with validation.
      *
+     * @param  array<string, mixed>  $data  attribute values (any attribute the model fills)
      * @return static
      *
      * @throws ValidationException
@@ -95,12 +122,15 @@ abstract class BaseEntity extends Model
         // NOTE: Do NOT call encryptFields() here - setAttribute() handles encryption
         // to prevent double encryption when create() calls fill() -> setAttribute()
 
-        return static::create($data);
+        // what static::create($data) forwards to, spelled out: typed static (the forwarded call
+        // is typed as the base class)
+        return $instance->newQuery()->create($data);
     }
 
     /**
      * Update the entity with validation.
      *
+     * @param  array<string, mixed>  $data  attribute values (any attribute the model fills)
      * @return bool
      *
      * @throws ValidationException
@@ -119,9 +149,11 @@ abstract class BaseEntity extends Model
     /**
      * Validate the given data.
      *
+     * @param  array<string, mixed>  $data
+     *
      * @throws ValidationException
      */
-    protected function validateData(array $data)
+    protected function validateData(array $data): void
     {
         if (! empty($this->validations)) {
             $validator = Validator::make($data, $this->validations);
@@ -135,13 +167,14 @@ abstract class BaseEntity extends Model
     /**
      * Encrypt sensitive fields.
      *
-     * @return array
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
      */
     protected function encryptFields(array $data)
     {
         foreach ($this->encrypted as $field) {
             if (isset($data[$field])) {
-                $data[$field] = Crypt::encryptString($data[$field]);
+                $data[$field] = Crypt::encryptString(self::encryptableText($field, $data[$field]));
             }
         }
 
@@ -149,9 +182,29 @@ abstract class BaseEntity extends Model
     }
 
     /**
+     * The text an encrypted attribute stores: a string, or a number or boolean as its text (what
+     * Crypt::encryptString() made of them before). Anything else (an array, an object) cannot be
+     * encrypted as text: our caller's error, not the user's.
+     */
+    private static function encryptableText(string $key, mixed $value): string
+    {
+        if (is_string($value)) {
+            return $value;
+        }
+        if (is_int($value) || is_float($value) || is_bool($value)) {
+            return (string) $value;
+        }
+        if ($value instanceof \Stringable) {
+            return (string) $value;
+        }
+
+        throw new \InvalidArgumentException("Encrypted attribute {$key} must be text, got ".get_debug_type($value));
+    }
+
+    /**
      * Decrypt sensitive fields.
      *
-     * @param  string  $value
+     * @param  string|null  $value
      * @return string|null
      */
     protected function decryptField($value)
@@ -177,7 +230,8 @@ abstract class BaseEntity extends Model
     {
         $value = parent::getAttribute($key);
 
-        if (in_array($key, $this->encrypted) && $value !== null) {
+        // an encrypted column holds the ciphertext text; anything else is returned as stored
+        if (in_array($key, $this->encrypted) && is_string($value)) {
             return $this->decryptField($value);
         }
 
@@ -192,12 +246,14 @@ abstract class BaseEntity extends Model
      */
     public function setAttribute($key, $value)
     {
+        $value = $this->emptyDateAsNull($key, $value);
+
         // Only encrypt non-null values for encrypted fields
         if (in_array($key, $this->encrypted) && $value !== null) {
-            $value = Crypt::encryptString($value);
+            $value = Crypt::encryptString(self::encryptableText($key, $value));
         }
 
-        parent::setAttribute($key, $value);
+        parent::setAttribute($key, $this->calendarDateAsWritten($key, $value));
     }
 
     /**
@@ -217,12 +273,38 @@ abstract class BaseEntity extends Model
             throw new \Exception('Deletion not allowed for this entity');
         }
 
-        // Set deleted_by if the column exists and deletedBy is provided
-        if ($deletedBy && in_array('deleted_by', $this->getFillable())) {
-            $this->deleted_by = $deletedBy;
+        // Set deleted_by if the table has the column and deletedBy is provided (saved by the soft
+        // delete). It asked "is deleted_by in $fillable?": 27 models whose table has it do not
+        // list it, so their deletions recorded no one (TableColumns).
+        if ($deletedBy && TableColumns::has($this, 'deleted_by')) {
+            $this->setAttribute('deleted_by', $deletedBy);
         }
 
         return $this->delete(); // Uses SoftDeletes trait - sets deleted = true
+    }
+
+    /**
+     * The record's partition_id: null when its table has no such column (see the class
+     * docblock) or the value is not set. Code that works on any entity must treat null as "no
+     * partition" — never as a match for a user's partition.
+     */
+    public function partitionIdOrNull(): ?string
+    {
+        $value = $this->getAttribute('partition_id');
+
+        return is_string($value) ? $value : null;
+    }
+
+    /**
+     * The record's created_by (its owner): null when its table has no such column (see the class
+     * docblock) or the record has no creator. A null owner is no one: never compare it to a user
+     * id that could be null or empty.
+     */
+    public function createdByOrNull(): ?string
+    {
+        $value = $this->getAttribute('created_by');
+
+        return is_string($value) && $value !== '' ? $value : null;
     }
 
     /**
@@ -235,7 +317,8 @@ abstract class BaseEntity extends Model
     public function checkPermission($action, $userId = null)
     {
         if (method_exists($this, 'hasPermission')) {
-            return $this->hasPermission($action, $userId);
+            // a model's own hasPermission() answers a bool; anything else is not a grant
+            return $this->hasPermission($action, $userId) === true;
         }
 
         return true; // Default to true if no permission method exists

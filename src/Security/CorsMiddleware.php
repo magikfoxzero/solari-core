@@ -4,6 +4,7 @@ namespace NewSolari\Core\Security;
 
 use Closure;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -12,7 +13,7 @@ class CorsMiddleware
     /**
      * Handle an incoming request.
      *
-     * @return mixed
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -38,13 +39,19 @@ class CorsMiddleware
      */
     private function addCorsHeaders(Response $response, ?Request $request = null): void
     {
-        // Get configuration values
-        $allowedOrigins = config('cors.allowed_origins', []);
-        $allowedMethods = config('cors.allowed_methods', ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']);
-        $allowedHeaders = config('cors.allowed_headers', ['Content-Type', 'Authorization', 'X-Requested-With']);
-        $exposedHeaders = config('cors.exposed_headers', []);
-        $supportsCredentials = config('cors.supports_credentials', false);
+        // Get configuration values (lists of strings; a list holding anything else is a
+        // misconfiguration: InvalidArgumentException, a logged 500)
+        $allowedOrigins = self::stringList('cors.allowed_origins', Config::array('cors.allowed_origins', []));
+        $allowedMethods = self::stringList('cors.allowed_methods', Config::array('cors.allowed_methods', ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']));
+        $allowedHeaders = self::stringList('cors.allowed_headers', Config::array('cors.allowed_headers', ['Content-Type', 'Authorization', 'X-Requested-With']));
+        $exposedHeaders = self::stringList('cors.exposed_headers', Config::array('cors.exposed_headers', []));
+        // Every app's config/cors.php casts both (filter_var, 2026-11-30: env() gave a bool for
+        // true/false and the text as written otherwise, "1", "3600"); read the same way here, so a
+        // config that does not cast them (a package's or a test's) means the same
+        $credentials = config('cors.supports_credentials', false);
+        $supportsCredentials = is_bool($credentials) ? $credentials : filter_var($credentials, FILTER_VALIDATE_BOOLEAN);
         $maxAge = config('cors.max_age', 86400);
+        $maxAge = is_int($maxAge) || (is_string($maxAge) && ctype_digit($maxAge)) ? (string) $maxAge : '86400';
 
         // Sanitize the origin header to prevent header injection attacks
         $requestOrigin = $request ? $this->sanitizeOrigin($request->header('Origin')) : null;
@@ -72,15 +79,38 @@ class CorsMiddleware
             $response->headers->set('Access-Control-Allow-Credentials', 'true');
         }
 
-        $response->headers->set('Access-Control-Max-Age', (string) $maxAge);
+        $response->headers->set('Access-Control-Max-Age', $maxAge);
 
         // Vary header is important when origin can change
         $response->headers->set('Vary', 'Origin');
     }
 
     /**
+     * A config list of strings (keys dropped: the origin lists come from array_filter()).
+     *
+     * @param  array<array-key, mixed>  $values
+     * @return list<string>
+     *
+     * @throws \InvalidArgumentException an entry that is not a string
+     */
+    private static function stringList(string $key, array $values): array
+    {
+        $strings = [];
+        foreach ($values as $value) {
+            if (! is_string($value)) {
+                throw new \InvalidArgumentException("Configuration value for key [{$key}] must be a list of strings.");
+            }
+            $strings[] = $value;
+        }
+
+        return $strings;
+    }
+
+    /**
      * Determine the allowed origin based on strict allowlist validation.
      * SECURITY: Never reflects arbitrary origins.
+     *
+     * @param  array<string>  $allowedOrigins
      */
     private function determineAllowedOrigin(?string $requestOrigin, array $allowedOrigins, bool $supportsCredentials): ?string
     {

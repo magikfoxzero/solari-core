@@ -44,6 +44,14 @@ trait HasHierarchy
                 return true;
             }
 
+            // a parent is named by its record id (a string); anything else names no record (it
+            // was a TypeError in wouldCreateCircularReference(string))
+            if (! is_string($proposedParentId)) {
+                throw new \InvalidArgumentException(
+                    "Cannot set {$parentColumn}: not a record id"
+                );
+            }
+
             // Check for circular reference
             if ($model->wouldCreateCircularReference($proposedParentId)) {
                 throw new \InvalidArgumentException(
@@ -111,21 +119,17 @@ trait HasHierarchy
             }
             $visited[$currentId] = true;
 
-            // Find the parent of the current node
-            $query = static::where('record_id', $currentId);
-
-            // Scope by partition if available
-            if (property_exists($this, 'partition_id') && $this->partition_id) {
-                $query->where('partition_id', $this->partition_id);
-            }
-
-            $ancestor = $query->first();
+            // Find the parent of the current node, in this record's partition
+            $ancestor = $this->hierarchyQuery($currentId)->first();
 
             if ($ancestor === null) {
                 return false; // End of chain
             }
 
-            $currentId = $ancestor->{$parentColumn};
+            // a parent id is a string; null or '' is the root (the next lookup of '' found
+            // nothing, the end of the chain, as now)
+            $parentId = $ancestor->getAttribute($parentColumn);
+            $currentId = is_string($parentId) && $parentId !== '' ? $parentId : null;
             $depth++;
         }
 
@@ -134,9 +138,31 @@ trait HasHierarchy
     }
 
     /**
-     * Get all ancestor IDs for this entity (up the hierarchy).
+     * The row with this record_id, in this record's partition when it has one.
+     *
+     * The partition condition was `property_exists($this, 'partition_id')`: an Eloquent attribute
+     * is not a PHP property, so it was never applied and the walk followed parent ids into any
+     * partition (system users bypass the partition scope).
+     *
+     * @return \Illuminate\Database\Eloquent\Builder<static>
      */
-    public function getAncestorIds(int $maxDepth = null): array
+    protected function hierarchyQuery(string $recordId): \Illuminate\Database\Eloquent\Builder
+    {
+        $query = static::query()->where('record_id', $recordId);
+        $partitionId = $this->getAttribute('partition_id');
+        if (is_string($partitionId) && $partitionId !== '') {
+            $query->where('partition_id', $partitionId);
+        }
+
+        return $query;
+    }
+
+    /**
+     * Get all ancestor IDs for this entity (up the hierarchy).
+     *
+     * @return list<string>
+     */
+    public function getAncestorIds(?int $maxDepth = null): array
     {
         $maxDepth = $maxDepth ?? $this->getMaxHierarchyDepth();
         $parentColumn = $this->getParentColumn();
@@ -144,18 +170,13 @@ trait HasHierarchy
         $currentId = $this->{$parentColumn};
         $depth = 0;
 
-        while ($currentId !== null && $depth < $maxDepth) {
-            if (in_array($currentId, $ancestors)) {
+        while (is_string($currentId) && $currentId !== '' && $depth < $maxDepth) {
+            if (in_array($currentId, $ancestors, true)) {
                 break; // Cycle detected
             }
             $ancestors[] = $currentId;
 
-            $query = static::where('record_id', $currentId);
-            if (property_exists($this, 'partition_id') && $this->partition_id) {
-                $query->where('partition_id', $this->partition_id);
-            }
-
-            $ancestor = $query->first();
+            $ancestor = $this->hierarchyQuery($currentId)->first();
             if ($ancestor === null) {
                 break;
             }
@@ -180,7 +201,7 @@ trait HasHierarchy
      */
     public function isDescendantOf(string $ancestorId): bool
     {
-        return in_array($ancestorId, $this->getAncestorIds());
+        return in_array($ancestorId, $this->getAncestorIds(), true);
     }
 
     /**
@@ -188,49 +209,64 @@ trait HasHierarchy
      */
     public function isAncestorOf(string $descendantId): bool
     {
-        $descendant = static::find($descendantId);
-        if (!$descendant || !method_exists($descendant, 'getAncestorIds')) {
+        $descendant = static::query()->find($descendantId);
+        if ($descendant === null) {
             return false;
         }
 
-        return in_array($this->getKey(), $descendant->getAncestorIds());
+        return in_array($this->getKey(), $descendant->getAncestorIds(), true);
     }
 
     /**
      * Safe recursive deletion that prevents infinite loops.
      * Use instead of naive recursive deletion.
      *
+     * deleted_by was set only when `property_exists($this, 'deleted_by')` — never, for an
+     * Eloquent attribute — so no deletion through here recorded who deleted (nothing calls this
+     * today; Task and PrivateMessage declare its child relation).
+     *
      * @param  string|null  $deletedBy  The user ID performing the deletion
-     * @param  array  $visited  Internal: tracks visited nodes to prevent cycles
+     * @param  array<array-key, true>  $visited  Internal: tracks visited nodes (by key) to prevent cycles
      * @param  int  $depth  Internal: current recursion depth
      */
     public function safeDeleteWithChildren(?string $deletedBy = null, array &$visited = [], int $depth = 0): int
     {
         $maxDepth = $this->getMaxHierarchyDepth();
 
+        // a saved record's key (record_id): an unsaved model has nothing to delete
+        $key = $this->getKey();
+        if (! is_string($key) && ! is_int($key)) {
+            throw new \LogicException(static::class.'::safeDeleteWithChildren() needs a saved record');
+        }
+
         // Prevent infinite recursion
-        if ($depth >= $maxDepth || isset($visited[$this->getKey()])) {
+        if ($depth >= $maxDepth || isset($visited[$key])) {
             return 0;
         }
 
-        $visited[$this->getKey()] = true;
+        $visited[$key] = true;
         $deletedCount = 0;
 
         // Delete children first (if child relation is defined)
         $childRelation = $this->getChildRelation();
         if ($childRelation && method_exists($this, $childRelation)) {
-            $children = $this->{$childRelation}()->get();
-            foreach ($children as $child) {
+            $relation = $this->{$childRelation}();
+            if (! $relation instanceof \Illuminate\Database\Eloquent\Relations\Relation) {
+                throw new \LogicException(static::class."::{$childRelation}() (getChildRelation()) is not a relation");
+            }
+            foreach ($relation->get() as $child) {
                 if (method_exists($child, 'safeDeleteWithChildren')) {
-                    $deletedCount += $child->safeDeleteWithChildren($deletedBy, $visited, $depth + 1);
+                    $deleted = $child->safeDeleteWithChildren($deletedBy, $visited, $depth + 1);
+                    $deletedCount += is_int($deleted) ? $deleted : 0;
                 }
             }
         }
 
-        // Set deleted_by if model supports it
-        if ($deletedBy && property_exists($this, 'deleted_by')) {
-            $this->deleted_by = $deletedBy;
-            $this->save();
+        // Set deleted_by if the table has it (saved by the soft delete below; the same cached
+        // check as BaseEntity::deleteWithValidation())
+        if ($deletedBy !== null && $deletedBy !== ''
+            && \NewSolari\Core\Entity\TableColumns::has($this, 'deleted_by')) {
+            $this->setAttribute('deleted_by', $deletedBy);
         }
 
         // Delete self

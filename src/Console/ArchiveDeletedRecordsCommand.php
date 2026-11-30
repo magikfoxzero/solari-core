@@ -4,6 +4,7 @@ namespace NewSolari\Core\Console;
 
 use NewSolari\Core\Services\ArchiveService;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Config;
 
 /**
  * Archive Deleted Records Command
@@ -54,7 +55,7 @@ class ArchiveDeletedRecordsCommand extends Command
         $specificTable = $this->option('table');
         $partitionId = $this->option('partition');
         $ignoreRetention = $this->option('ignore-retention');
-        $retentionDays = config('archive.retention_days', 30);
+        $retentionDays = Config::integer('archive.retention_days', 30); // config/archive.php casts it
 
         $this->info('Archive Deleted Records');
         $this->info('=======================');

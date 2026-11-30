@@ -166,48 +166,6 @@ return new class extends Migration
             });
         }
 
-        if (!Schema::hasTable('migration_baseline')) {
-            Schema::create('migration_baseline', function (Blueprint $table) {
-                $table->id();
-                $table->string('table_name', 64);
-                $table->bigInteger('row_count_total')->default(0);
-                $table->bigInteger('row_count_active')->default(0);
-                $table->bigInteger('row_count_deleted')->default(0);
-                $table->string('content_checksum', 64)->nullable();
-                $table->bigInteger('unique_sources')->default(0);
-                $table->bigInteger('unique_targets')->default(0);
-                $table->bigInteger('orphan_count')->default(0);
-                $table->enum('migration_status', ['baseline_captured', 'migration_in_progress', 'migration_completed', 'validation_passed', 'validation_failed', 'rolled_back'])->default('baseline_captured');
-                $table->timestamp('migration_started_at')->nullable();
-                $table->timestamp('migration_completed_at')->nullable();
-                $table->bigInteger('rows_migrated')->default(0);
-                $table->bigInteger('rows_failed')->default(0);
-                $table->text('validation_errors')->nullable();
-                $table->json('validation_details')->nullable();
-                $table->timestamp('captured_at')->useCurrent();
-                $table->string('captured_by', 36)->nullable();
-                $table->unique(['table_name', 'captured_at'], 'idx_baseline_snapshot');
-                $table->index('migration_status', 'migration_baseline_migration_status_index');
-                $table->index('migration_started_at', 'migration_baseline_migration_started_at_index');
-                $table->index('migration_completed_at', 'migration_baseline_migration_completed_at_index');
-                $table->index('table_name', 'migration_baseline_table_name_index');
-            });
-        }
-
-        if (!Schema::hasTable('migration_errors')) {
-            Schema::create('migration_errors', function (Blueprint $table) {
-                $table->id();
-                $table->string('table_name', 64);
-                $table->string('record_id', 36)->nullable();
-                $table->text('error_message');
-                $table->json('error_context')->nullable();
-                $table->enum('error_type', ['missing_source', 'missing_target', 'invalid_data', 'constraint_violation', 'transformation_error', 'other'])->default('other');
-                $table->timestamp('occurred_at')->useCurrent();
-                $table->index(['table_name', 'error_type'], 'migration_errors_table_name_error_type_index');
-                $table->index('occurred_at', 'migration_errors_occurred_at_index');
-            });
-        }
-
         // push_subscriptions moved to push-notifications module migration
 
         if (!Schema::hasTable('record_shares')) {
@@ -386,8 +344,6 @@ return new class extends Migration
         Schema::dropIfExists('sessions');
         Schema::dropIfExists('relationship_type_registry');
         Schema::dropIfExists('record_shares');
-        Schema::dropIfExists('migration_errors');
-        Schema::dropIfExists('migration_baseline');
         Schema::dropIfExists('jobs');
         Schema::dropIfExists('job_batches');
         Schema::dropIfExists('idempotency_keys');

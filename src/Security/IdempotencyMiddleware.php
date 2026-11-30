@@ -35,6 +35,8 @@ class IdempotencyMiddleware
 
     /**
      * Handle an incoming request.
+     *
+     * @param  \Closure(\Illuminate\Http\Request): (\Symfony\Component\HttpFoundation\Response)  $next
      */
     public function handle(Request $request, Closure $next): Response
     {
@@ -63,7 +65,31 @@ class IdempotencyMiddleware
 
         $requestPath = $request->path();
         $requestMethod = $request->method();
-        $requestHash = IdempotencyKey::hashRequestBody($request->all());
+
+        // Phase 24 round 7 HIGH-1+2: body-hash derivation is shared with
+        // sibling `BaseController::idempotent()` via `IdempotencyHasher`
+        // so a request the middleware treats as a replay is also treated
+        // as a replay by the controller-level helper (and vice versa).
+        // The hasher applies file-metadata fold-in, recursive ksort, and
+        // JSON_THROW_ON_ERROR — see that class for the full pipeline.
+        // A `JsonException` here is surfaced as a 422 rather than
+        // silently producing the hash of `false` and proceeding.
+        try {
+            $requestHash = IdempotencyHasher::hashRequest($request);
+        } catch (\JsonException $e) {
+            Log::warning('Idempotency body could not be encoded for hashing', [
+                'key' => $idempotencyKey,
+                'user_id' => $user->record_id,
+                'path' => $requestPath,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'value' => false,
+                'result' => 'Idempotent request body contains values that cannot be JSON-encoded for hashing.',
+                'code' => 422,
+            ], 422);
+        }
 
         // Check for existing idempotency key
         $existing = IdempotencyKey::findExisting(

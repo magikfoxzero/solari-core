@@ -4,7 +4,11 @@ namespace NewSolari\Core\Entity\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
+use NewSolari\Core\Entity\Traits\StoresDatesInAppTimezone;
+use NewSolari\Core\Security\IdempotencyHasher;
+use NewSolari\Core\Support\IdentityModels;
 
 /**
  * Idempotency Key Model
@@ -26,6 +30,8 @@ use Illuminate\Support\Str;
  */
 class IdempotencyKey extends Model
 {
+    use StoresDatesInAppTimezone; // not a BaseEntity: store date-times as the instant they name
+
     /**
      * The table associated with the model.
      */
@@ -49,7 +55,7 @@ class IdempotencyKey extends Model
     /**
      * The attributes that are mass assignable.
      *
-     * @var array<string>
+     * @var list<string>
      */
     protected $fillable = [
         'record_id',
@@ -89,17 +95,19 @@ class IdempotencyKey extends Model
 
     /**
      * Get the user that owns this idempotency key.
+     *
+     * @return BelongsTo<Model, $this>
      */
     public function user(): BelongsTo
     {
-        return $this->belongsTo(app('identity.user_model'), 'user_id', 'record_id');
+        return $this->belongsTo(IdentityModels::user(), 'user_id', 'record_id');
     }
 
     /**
      * Scope a query to only include non-expired keys.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder  $query
-     * @return \Illuminate\Database\Eloquent\Builder
+     * @param  \Illuminate\Database\Eloquent\Builder<self>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<self>
      */
     public function scopeNotExpired($query)
     {
@@ -109,8 +117,8 @@ class IdempotencyKey extends Model
     /**
      * Scope a query to only include expired keys.
      *
-     * @param  \Illuminate\Database\Eloquent\Builder  $query
-     * @return \Illuminate\Database\Eloquent\Builder
+     * @param  \Illuminate\Database\Eloquent\Builder<self>  $query
+     * @return \Illuminate\Database\Eloquent\Builder<self>
      */
     public function scopeExpired($query)
     {
@@ -143,17 +151,25 @@ class IdempotencyKey extends Model
     /**
      * Create a hash of the request body for comparison.
      *
-     * @param  mixed  $requestBody  The request body (array or string)
+     * Phase 24 round 7 HIGH-1+2: delegates to `IdempotencyHasher` so
+     * this legacy entry point produces the same hash as the new shared
+     * helper used by `BaseController::idempotent()` and
+     * `IdempotencyMiddleware`. Direct callers of this method (legacy
+     * code paths) get the order-insensitive recursive-ksort + throw-on-
+     * unencodable contract for free.
+     *
+     * @param  array<array-key, mixed>|string  $requestBody  The request body (parsed array or raw string)
      * @return string SHA-256 hash
+     *
+     * @throws \JsonException when an array body cannot be JSON-encoded.
      */
-    public static function hashRequestBody($requestBody): string
+    public static function hashRequestBody(array|string $requestBody): string
     {
         if (is_array($requestBody)) {
-            // Sort keys for consistent hashing regardless of order
-            $requestBody = json_encode($requestBody, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            return IdempotencyHasher::hashBody($requestBody);
         }
 
-        return hash('sha256', (string) $requestBody);
+        return hash('sha256', $requestBody);
     }
 
     /**
@@ -184,7 +200,8 @@ class IdempotencyKey extends Model
      */
     public static function getExpirationSeconds(): int
     {
-        return (int) config('idempotency.expiration_seconds', 86400);
+        // config/idempotency.php (core's and the package's) casts it
+        return Config::integer('idempotency.expiration_seconds', 86400);
     }
 
     /**
@@ -194,6 +211,7 @@ class IdempotencyKey extends Model
      */
     public static function deleteExpired(): int
     {
-        return static::expired()->delete();
+        // the query builder's delete() (what the Eloquent builder's forwards to, typed)
+        return static::expired()->toBase()->delete();
     }
 }

@@ -40,12 +40,25 @@ trait SoftDeleteCascade
     /**
      * Get the relationships to cascade delete.
      * Override in model: protected static array $cascadeOnDelete = ['children'];
+     *
+     * @return list<string>
      */
     protected static function getCascadeOnDelete(): array
     {
-        return property_exists(static::class, 'cascadeOnDelete')
-            ? static::$cascadeOnDelete
-            : [];
+        $declared = property_exists(static::class, 'cascadeOnDelete') ? static::$cascadeOnDelete : [];
+        if (! is_array($declared)) {
+            throw new \LogicException(static::class.'::$cascadeOnDelete must be a list of relation names');
+        }
+
+        $relations = [];
+        foreach ($declared as $relation) {
+            if (! is_string($relation)) {
+                throw new \LogicException(static::class.'::$cascadeOnDelete must be a list of relation names');
+            }
+            $relations[] = $relation;
+        }
+
+        return $relations;
     }
 
     /**
@@ -54,9 +67,28 @@ trait SoftDeleteCascade
      */
     protected static function shouldCascadeOnRestore(): bool
     {
-        return property_exists(static::class, 'cascadeOnRestore')
-            ? static::$cascadeOnRestore
-            : false;
+        $declared = property_exists(static::class, 'cascadeOnRestore') ? static::$cascadeOnRestore : false;
+        if (! is_bool($declared)) {
+            throw new \LogicException(static::class.'::$cascadeOnRestore must be a bool');
+        }
+
+        return $declared;
+    }
+
+    /**
+     * The model's relation of that name (a declared cascade relation that is not one is our own
+     * declaration error).
+     *
+     * @return \Illuminate\Database\Eloquent\Relations\Relation<\Illuminate\Database\Eloquent\Model, \Illuminate\Database\Eloquent\Model, mixed>
+     */
+    private function cascadeRelation(string $relation): \Illuminate\Database\Eloquent\Relations\Relation
+    {
+        $related = $this->$relation();
+        if (! $related instanceof \Illuminate\Database\Eloquent\Relations\Relation) {
+            throw new \LogicException(static::class."::{$relation}() (in \$cascadeOnDelete) is not a relation");
+        }
+
+        return $related;
     }
 
     /**
@@ -70,8 +102,9 @@ trait SoftDeleteCascade
             return;
         }
 
-        // Get deleted_by value if available
-        $deletedBy = $this->deleted_by ?? null;
+        // Get deleted_by value if available (a user id; '' is none, as before)
+        $deletedBy = $this->getAttribute('deleted_by');
+        $deletedBy = is_string($deletedBy) && $deletedBy !== '' ? $deletedBy : null;
 
         foreach ($cascadeRelations as $relation) {
             $this->cascadeDeleteRelation($relation, $deletedBy);
@@ -94,21 +127,24 @@ trait SoftDeleteCascade
         }
 
         try {
-            $this->$relation()->each(function ($child) use ($deletedBy) {
-                // Skip if child is already deleted
-                if (property_exists($child, 'deleted') && $child->deleted) {
+            // a relation's rows are models (method_exists() also accepted a class name)
+            $this->cascadeRelation($relation)->each(function (\Illuminate\Database\Eloquent\Model $child) use ($deletedBy) {
+                // Skip a child that is already deleted (a relation that includes deleted rows):
+                // deleting it again would overwrite its deleted_by and re-fire its cascade.
+                // 'deleted' is an Eloquent attribute, not a PHP property: the property_exists()
+                // check this replaced was always false, so no child was ever skipped.
+                if (self::isDeletedRow($child)) {
                     return;
                 }
 
-                // Propagate deleted_by if the child supports it
-                if ($deletedBy && in_array('deleted_by', $child->getFillable())) {
-                    $child->deleted_by = $deletedBy;
+                // Propagate deleted_by if the child's table has the column (not "if the child's
+                // $fillable lists it": most do not, and their cascaded deletions recorded no one)
+                if ($deletedBy && \NewSolari\Core\Entity\TableColumns::has($child, 'deleted_by')) {
+                    $child->setAttribute('deleted_by', $deletedBy);
                 }
 
                 // Perform soft delete (will trigger cascade on child if it has the trait)
-                if (method_exists($child, 'delete')) {
-                    $child->delete();
-                }
+                $child->delete();
             });
         } catch (\Exception $e) {
             Log::error('SoftDeleteCascade: Failed to cascade delete', [
@@ -120,6 +156,17 @@ trait SoftDeleteCascade
 
             throw $e;
         }
+    }
+
+    /**
+     * Whether a row's boolean 'deleted' column is set: true with the SoftDeletes trait's boolean
+     * cast, 1 or '1' as the driver returns it on a model without the cast.
+     */
+    private static function isDeletedRow(\Illuminate\Database\Eloquent\Model $row): bool
+    {
+        $deleted = $row->getAttribute('deleted');
+
+        return $deleted === true || $deleted === 1 || $deleted === '1';
     }
 
     /**
@@ -148,14 +195,25 @@ trait SoftDeleteCascade
         }
 
         try {
-            // Get only soft-deleted children
-            $this->$relation()->onlyDeleted()->each(function ($child) {
-                // Clear deleted_by when restoring
-                if (in_array('deleted_by', $child->getFillable())) {
-                    $child->deleted_by = null;
-                }
+            $related = $this->cascadeRelation($relation);
 
-                // Perform restore (will trigger cascade on child if it has the trait)
+            // A relation to a model without soft deletes (IdentityPartition's `apps`) has nothing
+            // to restore: its rows were hard-deleted by the delete cascade. onlyDeleted() is a
+            // SoftDeletes scope, and on such a model it threw BadMethodCallException, so the
+            // parent could not be restored.
+            $childModel = $related->getRelated();
+            if (! in_array(SoftDeletes::class, class_uses_recursive($childModel), true)) {
+                return;
+            }
+
+            // Get only soft-deleted children: SoftDeletes::scopeOnlyDeleted(), spelled out (a
+            // scope is not visible on a relation to any model)
+            $related->withoutGlobalScope('notDeleted')
+                ->where($childModel->getTable().'.deleted', true)
+                ->each(function (\Illuminate\Database\Eloquent\Model $child) {
+                // Perform restore (will trigger cascade on child if it has the trait). It clears
+                // the child's deleted_by too (SoftDeletes::restore(), as for any restored record;
+                // the clear here ran only for a child whose $fillable listed the column).
                 if (method_exists($child, 'restore')) {
                     $child->restore();
                 }
