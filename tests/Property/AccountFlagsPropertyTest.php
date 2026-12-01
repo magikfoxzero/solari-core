@@ -144,7 +144,8 @@ class AccountFlagsPropertyTest extends PropertyTestCase
         ];
 
         return match ($key) {
-            'POST api/users' => [[], $newUser],
+            // an admin's creation takes no password (owner's answer 17: the account gets an invitation)
+            'POST api/users' => [[], array_diff_key($newUser, ['password' => true, 'password_confirmation' => true])],
             'POST api/auth/register' => [[], $newUser],
             // a member changes themself, the admin a member of their partition
             'PUT api/users/{id}' => [['id' => TenantWorld::userId($actor === 'a_admin' ? 'a_member' : $actor)], ['first_name' => 'Pbt'.$n]],

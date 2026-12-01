@@ -9,9 +9,13 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Testing\TestResponse;
+use Firebase\JWT\JWT;
 use NewSolari\Core\Tests\Property\Support\PropertyTestCase;
+use NewSolari\Identity\Mail\EmailChangeProposedMail;
+use NewSolari\Identity\Models\Group;
 use NewSolari\Identity\Models\IdentityPartition;
 use NewSolari\Identity\Models\IdentityUser;
+use NewSolari\Identity\Models\Permission;
 use NewSolari\Identity\Models\RegistrySetting;
 use NewSolari\Identity\Models\UserPasskey;
 
@@ -30,7 +34,16 @@ use NewSolari\Identity\Models\UserPasskey;
  *  - registration with the account's address vs a free one, then a resend of its verification
  *    (the second: the unique rule's 422 on a taken address);
  *  - passkey sign-in options asked with the account's name, the orphan's, or none (the third:
- *    allowCredentials of the named account, and the orphan answer with its masked address).
+ *    allowCredentials of the named account, and the orphan answer with its masked address);
+ *  - an admin's creation of an account naming the address (owner's answer 17: an invitation to a
+ *    free address, the owner's notice for a taken one), then the account read back and its
+ *    invitation re-sent;
+ *  - an admin's proposal of the address for another account (owner's answer 16), confirmed by
+ *    that account's verified address - or, for an account without one, approved by a system user
+ *    - and the account read back.
+ *
+ * The admin properties are played by a signed-in admin (a system user, or the world's partition
+ * admin): an admin is not a holder of the address either, and must learn nothing of it.
  *
  * Per-IP rate limits (keyed by the address alone) are lifted here: each world has its own address
  * and they cannot depend on a name. Timing is equal by design (PasswordTiming::burn, mail after
@@ -194,6 +207,187 @@ final class AccountExistenceIndistinguishabilityTest extends PropertyTestCase
             };
 
             $this->assertSameTranscripts($this->world(self::KNOWN, $start, $play), $this->world(self::UNKNOWN, $start, $play), [$address, $firstName, $resend]);
+        });
+    }
+
+    /**
+     * The admins who act in the worlds: a system user (homed in neither) and each world's
+     * partition admin; with a real session token each (the authentication middleware as in
+     * production). Write limits lifted like the others.
+     *
+     * @return array{system: array{0: IdentityUser, 1: string}, K: array{0: IdentityUser, 1: string}, U: array{0: IdentityUser, 1: string}}
+     */
+    private function admins(): array
+    {
+        config(['ratelimits.write.standard' => ['max_attempts' => 100000, 'decay_minutes' => 1]]);
+        $admin = Permission::where('name', 'partitions.admin')->first() ?? Permission::create(['name' => 'partitions.admin',
+            'permission_type' => 'system', 'entity_type' => 'partitions']);
+        IdentityPartition::create(['record_id' => 'partition-ix-admins', 'name' => 'partition-ix-admins', 'is_active' => true]);
+
+        $make = function (string $username, string $partitionId) {
+            $user = IdentityUser::create(['partition_id' => $partitionId, 'username' => $username, 'email' => "{$username}@example.test",
+                'password_hash' => self::PASSWORD, 'password_required' => true, 'is_active' => true, 'email_verified_at' => now()]);
+            $user->partitions()->attach($partitionId);
+
+            return $user;
+        };
+        $root = $make('ix_root', 'partition-ix-admins');
+        $root->setSystemUser(true);
+        $out = ['system' => [$root, $this->tokenFor($root)]];
+        foreach (['K' => self::KNOWN, 'U' => self::UNKNOWN] as $world => $partitionId) {
+            $group = Group::create(['name' => 'Partition Admins', 'partition_id' => $partitionId, 'is_active' => true]);
+            $group->assignPermission($admin->record_id);
+            $padmin = $make('ix_padmin_'.$world, $partitionId);
+            $group->addUser($padmin->record_id);
+            $out[$world] = [$padmin, $this->tokenFor($padmin)];
+        }
+
+        return $out;
+    }
+
+    private function tokenFor(IdentityUser $user): string
+    {
+        $now = time();
+
+        return JWT::encode([
+            'iss' => config('jwt.oidc.issuer', 'https://auth.test.local'), 'aud' => 'solari',
+            'iat' => $now - 60, 'nbf' => $now - 60, 'exp' => $now + 86400, 'original_iat' => $now - 60,
+            'jti' => md5('ix-jti|'.$user->record_id), 'sid' => md5('ix-sid|'.$user->record_id), 'sub' => $user->record_id,
+            'partition_id' => $user->partition_id, 'username' => $user->username,
+            'is_system_user' => $user->isSystemUser(), 'is_active' => true,
+        ], (string) file_get_contents(base_path('tests/fixtures/oidc-test-private.pem')), 'RS256', (string) config('jwt.oidc.key_id', 'test-key-1'));
+    }
+
+    /** An admin's request in the world of $partitionId, as $who ('system' or the world's partition admin). */
+    private function asAdmin(array $admins, string $who, string $partitionId, string $method, string $uri, ?array $body = null): TestResponse
+    {
+        $this->flushHeaders();
+        [, $token] = $admins[$who === 'system' ? 'system' : ($partitionId === self::KNOWN ? 'K' : 'U')];
+        $this->withServerVariables(['REMOTE_ADDR' => $partitionId === self::KNOWN ? '10.9.0.1' : '10.9.0.2']);
+
+        return $this->withHeaders(['Authorization' => 'Bearer '.$token, 'X-Partition-ID' => $partitionId])->json($method, $uri, $body ?? []);
+    }
+
+    /**
+     * seen() with what an administration answer carries by nature blanked as well: the pivot rows'
+     * ids, the account's id ($same) and its time stamps (each world's rows are written a moment
+     * apart).
+     */
+    private function seenByAdmin(TestResponse $response, string $partitionId, array $same): array
+    {
+        [$status, $body, $headers] = $this->seen($response, $partitionId);
+        $blank = function (mixed $value) use (&$blank, $same): mixed {
+            if (is_array($value)) {
+                $out = [];
+                foreach ($value as $k => $v) {
+                    $out[$k] = in_array($k, ['user_id', 'group_id', 'id'], true) || (is_string($k) && str_ends_with($k, '_at')) ? '*' : $blank($v);
+                }
+
+                return $out;
+            }
+
+            return in_array($value, $same, true) ? 'SAME' : $value;
+        };
+
+        return [$status, $blank($body), $headers];
+    }
+
+    public function test_admin_creation_tells_nothing_of_the_address(): void
+    {
+        $admins = $this->admins();
+
+        $this->property(20)->forAll(
+            Generators::elements('ix@example.test', 'IX@example.test'),
+            Generators::elements('system', 'partition'),
+            Generators::elements(null, 'Ada'),
+            Generators::bool(),
+        )->then(function (string $address, string $who, ?string $firstName, bool $resend) use ($admins): void {
+            $username = 'ixnew'.++$this->run;
+
+            $play = function (string $partitionId) use ($address, $who, $firstName, $resend, $username, $admins): array {
+                $created = $this->asAdmin($admins, $who, $partitionId, 'POST', '/api/users', array_filter([
+                    'username' => $username, 'email' => $address, 'first_name' => $firstName, 'partition_id' => $partitionId,
+                ], fn ($v) => $v !== null));
+                if ($partitionId === self::UNKNOWN) { // non-vacuous: the free address's creation works
+                    $this->assertSame(201, $created->status(), 'the creation itself works (else the worlds agree on nothing)');
+                }
+                $id = (string) $created->json('result.record_id');
+                $transcript = [$this->seenByAdmin($created, $partitionId, [$id])];
+                if ($resend) {
+                    $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'POST', "/api/users/{$id}/password-reset-link"), $partitionId, [$id]);
+                }
+                $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'GET', "/api/users/{$id}"), $partitionId, [$id]);
+
+                return $transcript;
+            };
+
+            $this->assertSameTranscripts($play(self::KNOWN), $play(self::UNKNOWN), [$address, $who, $firstName, $resend]);
+        });
+    }
+
+    public function test_admin_proposal_tells_nothing_of_the_address(): void
+    {
+        $admins = $this->admins();
+
+        $this->property(20)->forAll(
+            Generators::elements('ix@example.test', 'IX@example.test'),
+            Generators::elements('system', 'partition'),
+            Generators::bool(), // the target has a verified address (it confirms) or none (a system user approves)
+        )->then(function (string $address, string $who, bool $verified) use ($admins): void {
+            $run = ++$this->run;
+            $targets = [];
+            foreach ([self::KNOWN, self::UNKNOWN] as $partitionId) {
+                $target = IdentityUser::create(['partition_id' => $partitionId, 'username' => 'ixtgt'.$run,
+                    'email' => $verified ? "target{$run}@example.test" : null, 'password_hash' => self::PASSWORD,
+                    'password_required' => true, 'is_active' => true, 'email_verified_at' => $verified ? now() : null]);
+                $target->partitions()->attach($partitionId);
+                $targets[$partitionId] = (string) $target->record_id;
+            }
+
+            $play = function (string $partitionId) use ($address, $who, $verified, $admins, $targets, $run): array {
+                $id = $targets[$partitionId];
+                $proposed = $this->asAdmin($admins, $who, $partitionId, 'PUT', "/api/users/{$id}", ['email' => $address]);
+                // non-vacuous: in the world where the address is free each step works (the other
+                // world's answers are compared with these below)
+                $free = $partitionId === self::UNKNOWN;
+                if ($free) {
+                    $this->assertSame(200, $proposed->status(), 'the proposal itself works');
+                }
+                $transcript = [$this->seenByAdmin($proposed, $partitionId, [$id])];
+                $agreed = null;
+                if ($verified) {
+                    // the account's verified address confirms (the newest confirmation link it got
+                    // in this world: the other world's target is asked only after this one plays)
+                    $mail = Mail::sent(EmailChangeProposedMail::class, fn ($m) => $m->hasTo("target{$run}@example.test"))->last();
+                    if ($free) {
+                        $this->assertNotNull($mail, 'the verified address was asked');
+                    }
+                    if ($mail === null) {
+                        $transcript[] = 'no confirmation link was mailed'; // differs from the free world's
+                    } else {
+                        parse_str((string) parse_url($mail->confirmUrl, PHP_URL_QUERY), $query);
+                        $this->flushHeaders();
+                        // an anonymous request: the test app keeps the admin's guard from the request
+                        // before (a fresh request in production has no user; with one, PartitionScope
+                        // would deny the account's lookup)
+                        $this->app['auth']->forgetGuards();
+                        $this->withServerVariables(['REMOTE_ADDR' => $partitionId === self::KNOWN ? '10.9.0.1' : '10.9.0.2']);
+                        $agreed = $this->postJson('/api/auth/email/confirm-change', ['token' => (string) $query['token']]);
+                        $transcript[] = $this->seen($agreed, $partitionId);
+                    }
+                } else {
+                    $agreed = $this->asAdmin($admins, 'system', $partitionId, 'POST', "/api/users/{$id}/email-proposal/approve");
+                    $transcript[] = $this->seenByAdmin($agreed, $partitionId, [$id]);
+                }
+                if ($free) {
+                    $this->assertSame(200, $agreed?->status(), 'the confirmation / approval itself works: '.$agreed?->getContent());
+                }
+                $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'GET', "/api/users/{$id}"), $partitionId, [$id]);
+
+                return $transcript;
+            };
+
+            $this->assertSameTranscripts($play(self::KNOWN), $play(self::UNKNOWN), [$address, $who, $verified]);
         });
     }
 

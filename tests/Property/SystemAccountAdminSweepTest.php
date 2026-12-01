@@ -98,6 +98,7 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
     /** The routes that must be in the sweep (a floor: the list itself is generated) */
     private const KNOWN = [
         'PUT api/users/{id}', 'DELETE api/users/{id}', 'POST api/users/{id}/password', 'POST api/users/{id}/password-reset-link',
+        'POST api/users/{id}/email-proposal/approve',
         'POST api/partitions/{id}/users/{userId}', 'DELETE api/partitions/{id}/users/{userId}',
         'POST api/groups/{id}/users/{userId}', 'DELETE api/groups/{id}/users/{userId}',
         'POST api/users/{userId}/permissions/{permissionId}', 'DELETE api/users/{userId}/permissions/{permissionId}',
@@ -223,6 +224,9 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
             // (an admin's set-password, refused for every other account since 2026-12-01)
             'POST api/users/{id}/password' => [['password', [], ['admin_password' => self::PASSWORD, 'new_password' => 'Pbt-Iam-N3w-Passw0rd!'], null]],
             'POST api/users/{id}/password-reset-link' => [['reset link', [], null, null]],
+            // owner's answer 16: a system user approves an admin's proposed address for an account
+            // without a verified one (prepared: the account has a proposal and no address)
+            'POST api/users/{id}/email-proposal/approve' => [['approve a proposed address', [], null, 'proposal']],
             'POST api/partitions/{id}/users/{userId}' => [['attach to A', ['id' => $a], null, null], ['attach to B', ['id' => $b], null, null]],
             'DELETE api/partitions/{id}/users/{userId}' => [
                 ['detach from A', ['id' => $a], null, null], ['detach from B', ['id' => $b], null, null],
@@ -283,6 +287,11 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
                     'record_id' => TenantWorld::uuid('ban|'.$accountId), 'user_id' => $accountId, 'banned_by' => TenantWorld::userId('system'),
                     'reason' => 'pbt-iam', 'banned_until' => null, 'partition_id' => $working, 'deleted' => false,
                     'created_at' => now()->subDay()->format('Y-m-d H:i:s'), 'updated_at' => now()->subDay()->format('Y-m-d H:i:s'),
+                ]);
+            }
+            if ($prepare === 'proposal') {
+                DB::table('identity_users')->where('record_id', $accountId)->update([
+                    'email' => null, 'email_verified_at' => null, 'proposed_email' => 'pbt-proposed-'.substr($accountId, 0, 8).'@example.com',
                 ]);
             }
             $before = $this->stored($accountId);

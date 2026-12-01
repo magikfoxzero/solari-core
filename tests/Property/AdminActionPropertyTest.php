@@ -124,10 +124,10 @@ class AdminActionPropertyTest extends PropertyTestCase
     /** @return array{0: string, 1: string, 2: ?array<string, mixed>} method, uri, body */
     private function request(array $a, int $n): array
     {
-        $pw = 'Pbt-Iam-Passw0rd!'.$n;
         switch ($a[0]) {
             case 'create-user':
-                $body = ['username' => "pbtnew{$n}", 'email' => "pbtnew{$n}@example.com", 'password' => $pw, 'password_confirmation' => $pw,
+                // no password: an admin never chooses one (owner's answer 17; the account gets an invitation)
+                $body = ['username' => "pbtnew{$n}", 'email' => "pbtnew{$n}@example.com",
                     'first_name' => 'New', 'last_name' => 'User', 'is_active' => true, 'is_system_user' => $a[2], 'group_ids' => [$this->groupId($a[3])]];
                 if (($p = $this->partitionId($a[1])) !== null) {
                     $body['partition_id'] = $p;
