@@ -65,16 +65,35 @@ abstract class PropertyTestCase extends TestCase
         }
     }
 
+    /** Seconds Eris may spend shrinking a failure, unless PBT_SHRINK_SECONDS names another. */
+    public const DEFAULT_SHRINK_SECONDS = 60;
+
     /**
      * Configure the next forAll(): $normal iterations (scaled in deep mode), shrinking a failure
-     * for at most a minute. Usage: $this->property(100)->forAll($gen)->then(fn ($x) => ...).
+     * for at most shrinkSeconds(). Usage: $this->property(100)->forAll($gen)->then(fn ($x) => ...).
      */
     protected function property(int $normal): static
     {
         $this->limitTo(self::iterations($normal));
-        $this->shrinkingTimeLimit(60);
+        $this->shrinkingTimeLimit(self::shrinkSeconds());
 
         return $this;
+    }
+
+    /**
+     * How long a failure is shrunk: PBT_SHRINK_SECONDS when it is a positive whole number
+     * (docker/bin/solari passes it into the test container), else DEFAULT_SHRINK_SECONDS. Deep
+     * runs set it lower, so a failing property reports a less shrunk counterexample rather than
+     * shrinking a large generated value until it runs out of memory (PropertyTestCaseShrinkTimeTest).
+     */
+    protected static function shrinkSeconds(): int
+    {
+        $raw = getenv('PBT_SHRINK_SECONDS');
+        if (is_string($raw) && preg_match('/^[1-9][0-9]{0,5}$/', $raw) === 1) {
+            return (int) $raw;
+        }
+
+        return self::DEFAULT_SHRINK_SECONDS;
     }
 
     /**

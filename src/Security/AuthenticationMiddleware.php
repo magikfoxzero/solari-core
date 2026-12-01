@@ -61,6 +61,13 @@ class AuthenticationMiddleware
     /** Request attribute with the verified claims of the JWT that authenticated the request. */
     public const CLAIMS_ATTRIBUTE = 'authenticated_token_claims';
 
+    /**
+     * The refusal's stable code while the account must change its password
+     * (identity_users.password_change_required): the 403 body carries `password_change_required:
+     * true`, which the SPA reads to show the change form (as it reads `reauth_required`).
+     */
+    public const PASSWORD_CHANGE_REQUIRED = 'password_change_required';
+
     /** Why the last validateBearerToken() call returned null (a key of the reasons above). */
     private ?string $tokenFailure = null;
 
@@ -121,6 +128,12 @@ class AuthenticationMiddleware
             $home = $authenticatedUser->getPartitionId();
             if (($partitionId === null || $partitionId === '') && $home !== null && $home !== '' && ! $authenticatedUser->isSystemUser()) {
                 $request->attributes->set(PartitionContext::ATTRIBUTE, $home);
+            }
+
+            // the must-change-password refusal holds here too, so feature tests see what
+            // production does (the other authorize() rules are not applied on this path)
+            if ($refusal = $this->refuseUntilPasswordChanged($request, $authenticatedUser)) {
+                return $refusal;
             }
 
             return $next($request);
@@ -303,6 +316,11 @@ class AuthenticationMiddleware
             return $refusal;
         }
 
+        // A password an admin set, or a home move: nothing but the change until it is made
+        if ($refusal = $this->refuseUntilPasswordChanged($request, $user)) {
+            return $refusal;
+        }
+
         // Hydrate Auth facade so Auth::user() works throughout the request lifecycle
         // (e.g. in PartitionScope's safety-net check for JWT-authenticated requests). The user
         // model is IdentityUser, an Authenticatable; a user the guard cannot hold is refused
@@ -468,6 +486,11 @@ class AuthenticationMiddleware
             return $this->fail('Authentication failed: Token has no partition', 403);
         }
 
+        // As on the JWT branch: an account that must change its password subscribes to nothing
+        if ($refusal = $this->refuseUntilPasswordChanged($request, $user)) {
+            return $refusal;
+        }
+
         // Authenticated as on the JWT branch (authorize()): PartitionScope reads Auth::user(), and
         // an empty guard is an unauthenticated request to it. A user the guard cannot hold is refused.
         if (! $user instanceof \Illuminate\Contracts\Auth\Authenticatable) {
@@ -509,6 +532,71 @@ class AuthenticationMiddleware
     private function endsOwnSessionsOnly(Request $request): bool
     {
         return $request->isMethod('POST') && in_array($request->path(), self::OWN_SESSION_ROUTES, true);
+    }
+
+    /**
+     * What a user whose password must be changed may still do: read their own account (the SPA
+     * shows the change form from it) and end their own sessions - besides the change itself (the
+     * password route with the caller's own id, isPasswordChangeRoute()). Exact method and path.
+     */
+    private const PASSWORD_CHANGE_ROUTES = [
+        'GET api/auth/me',
+        'POST api/auth/logout',
+        'POST api/auth/logout-everywhere',
+    ];
+
+    /**
+     * Must change password: while the user's identity_users.password_change_required is set (an
+     * admin set their password, or their home partition was moved), every route but the change and
+     * PASSWORD_CHANGE_ROUTES refuses, 403 with PASSWORD_CHANGE_REQUIRED. Every app authenticates
+     * here, and the flag is read from the user's row like is_active and the session cut-off, so no
+     * token - issued before the flag was set or while it is - gets past it. Cleared by the account's
+     * own change or a reset (IdentityController). verification/tla/iam InvMustChange.
+     */
+    protected function refuseUntilPasswordChanged(Request $request, IdentityUserContract $user): ?JsonResponse
+    {
+        if (! self::mustChangePassword($user) || $this->isPasswordChangeRoute($request, $user)) {
+            return null;
+        }
+
+        Log::info('Request refused: the account must change its password first', [
+            'user_id' => $user->getRecordId(),
+            'path' => $request->path(),
+        ]);
+
+        return response()->json([
+            'value' => false,
+            'result' => 'Password change required: please change your password to continue',
+            'code' => 403,
+            self::PASSWORD_CHANGE_REQUIRED => true,
+        ], 403);
+    }
+
+    /**
+     * The flag as stored (the identity model casts it to bool; the raw column reads 1). Not on
+     * IdentityUserContract (only the Eloquent user has the column), like storedCutoff(); any other
+     * user object has no flag.
+     */
+    private static function mustChangePassword(IdentityUserContract $user): bool
+    {
+        $flag = $user instanceof \Illuminate\Database\Eloquent\Model ? $user->getAttribute('password_change_required') : null;
+
+        return $flag === true || $flag === 1 || $flag === '1';
+    }
+
+    /**
+     * A route a user whose password must be changed may use: PASSWORD_CHANGE_ROUTES, or the change
+     * itself - POST api/users/{id}/password with the caller's own id. Another user's id is an
+     * admin setting someone else's password, refused like every other route.
+     */
+    private function isPasswordChangeRoute(Request $request, IdentityUserContract $user): bool
+    {
+        $path = $request->path();
+        if (in_array($request->getMethod().' '.$path, self::PASSWORD_CHANGE_ROUTES, true)) {
+            return true;
+        }
+
+        return $request->isMethod('POST') && $path === 'api/users/'.$user->getRecordId().'/password';
     }
 
     /** The user's home partition is one find() returns: set, not soft-deleted, not missing. */

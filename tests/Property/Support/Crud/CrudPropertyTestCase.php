@@ -1,0 +1,1214 @@
+<?php
+
+namespace NewSolari\Core\Tests\Property\Support\Crud;
+
+require_once __DIR__.'/CrudRandom.php';
+require_once __DIR__.'/CrudField.php';
+require_once __DIR__.'/CrudSpec.php';
+require_once __DIR__.'/CrudReference.php';
+require_once __DIR__.'/CrudMismatch.php';
+require_once __DIR__.'/../PropertyIterationsRollBack.php';
+
+use Firebase\JWT\JWT;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use NewSolari\Core\Tests\Property\Support\PropertyIterationsRollBack;
+
+/**
+ * The generic model-based CRUD harness for MiniAppBase modules (verification/PLAN.md section 5).
+ *
+ * Generated sequences of create, read, update, delete, restore, list, search and export, sent
+ * through the module service's HTTP kernel the way production authenticates (an RS256 JWT through
+ * core's AuthenticationMiddleware, never the test-only X-Test-User-Id), by five actors over two
+ * partitions: A's owner, member and partition admin, B's member, and a system user (home A) who
+ * works in A or selects B. After every step the response (status, record, list, search hits,
+ * export rows) and the module's whole table are compared with CrudReference, an in-memory model of
+ * the documented rules:
+ *
+ *  - a create stores exactly the accepted fields (defaults for the rest) in the working partition,
+ *    owned by the caller; a refused body (field rules, null on a required field, a rule over
+ *    several fields, a value taken in the partition) is a 422 and writes nothing;
+ *  - an update changes exactly the fields sent: null clears a nullable field, a refused body
+ *    changes nothing; partition_id, created_by, record_id, deleted and other server-owned keys in a
+ *    body are ignored on create and update;
+ *  - read / write / delete by id: 404 for no live record in the working partition (another
+ *    partition's, a deleted one, an unknown id), 403 for a record of it one may not read / change;
+ *  - list, search and export show exactly the live records of the working partition one may read
+ *    (search: those whose search fields contain the term, ASCII case-insensitive, LIKE wildcards
+ *    taken literally), with the stored values; list filters on the privacy flag, enum columns and
+ *    `exclude_meta_app`; unknown filters are ignored;
+ *  - a deleted record stays in the table (deleted = 1, deleted_by = the caller), invisible
+ *    everywhere, and a restore (the model's restore(): no HTTP route restores a mini-app record)
+ *    brings it back unchanged;
+ *  - no step answers 5xx.
+ *
+ * Sequences are decoded from one integer seed each (Eris is not a dependency of most module
+ * services, and generated structures shrink badly as tuples: README). The run's seeds follow
+ * PropertyTestCase's rules: PBT_SEED / ERIS_SEED (or 'random'), default 20261129; PBT_ITERATIONS
+ * scales the number of sequences (deep mode). A failing sequence is shrunk (bounded: steps removed
+ * in halves then one by one, then body keys removed; at most PBT_SHRINK_SECONDS, default 60, and
+ * 400 replays) and reported as the steps that still fail, with what the model expected.
+ *
+ * Each sequence runs in a savepoint rolled back after it (PropertyIterationsRollBack), over the
+ * world set up once per test: the two partitions, the actors, and four records made through the
+ * API (A's owner: private, A's member: public, B's member: one of each).
+ */
+abstract class CrudPropertyTestCase extends \Tests\TestCase
+{
+    use PropertyIterationsRollBack;
+    use RefreshDatabase;
+
+    public const DEFAULT_SEED = 20261129;
+
+    public const STANDARD_ITERATIONS = 100;
+
+    public const PA = 'crud-partition-a';
+
+    public const PB = 'crud-partition-b';
+
+    /** The longest search term the routes take (ApiConstants::SEARCH_TERM_MAX_LENGTH). */
+    public const SEARCH_MAX = 1000;
+
+    abstract protected function crudSpec(): CrudSpec;
+
+    protected CrudSpec $spec;
+
+    private CrudReference $base;
+
+    private bool $mysql = false;
+
+    /** Whether this database takes '\' as LIKE's escape (MySQL does; SQLite has no default one). */
+    private bool $likeEscapes = false;
+
+    private bool $hasDeletedBy = false;
+
+    private string $privateKey = '';
+
+    /** @var array<string, string> */
+    private array $tokens = [];
+
+    /** @var array<string, array{id: string, home: string, system: bool, admin_of: list<string>}> */
+    private array $actors = [];
+
+    /** @var list<string> */
+    private array $logged = [];
+
+    private bool $listening = false;
+
+    private int $requests = 0;
+
+    /** @var array<string, int> outcome counts ("update 422") over the run */
+    private array $reached = [];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->spec = $this->crudSpec();
+        $this->mysql = DB::connection()->getDriverName() === 'mysql';
+        $probe = DB::selectOne("SELECT CASE WHEN 'a_' LIKE 'a\\_' THEN 1 ELSE 0 END AS m");
+        $this->likeEscapes = (int) ($probe->m ?? 0) === 1;
+        $this->hasDeletedBy = Schema::hasColumn($this->spec->table, 'deleted_by');
+        foreach ($this->spec->fields as $f) {
+            // a field that is no column would be compared with nothing
+            $this->assertTrue(Schema::hasColumn($this->spec->table, $f->name), "{$this->spec->module}: the spec's field {$f->name} is not a column of {$this->spec->table}");
+        }
+
+        // tokens checked against a key made for this test (monorepo mode: the local public key)
+        $key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        openssl_pkey_export($key, $privateKey);
+        $this->privateKey = $privateKey;
+        $publicKeyPath = (string) tempnam(sys_get_temp_dir(), 'crud-oidc-');
+        file_put_contents($publicKeyPath, openssl_pkey_get_details($key)['key']);
+        config([
+            'services.identity.endpoint' => null,
+            'jwt.oidc.public_key_path' => $publicKeyPath,
+            'jwt.oidc.issuer' => 'https://auth.test.local',
+            // the service's .env may list words; generated text is judged by the CRUD rules only
+            'security.naughty_words_list' => '',
+            'services.anthropic.api_key' => null,
+        ]);
+        // nothing leaves the test; queued work is queued, not run (as after a response in production)
+        Http::preventStrayRequests();
+        Http::fake(fn () => Http::response(['value' => false, 'result' => 'crud: upstream unavailable'], 503));
+        Queue::fake();
+        Event::listen(\Illuminate\Log\Events\MessageLogged::class, function ($event) {
+            if ($this->listening && in_array($event->level, ['error', 'critical', 'alert', 'emergency'], true)) {
+                $context = $event->context;
+                unset($context['trace'], $context['exception_trace']);
+                $this->logged[] = $event->message.' '.substr((string) json_encode($context, JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), 0, 600);
+            }
+        });
+
+        $this->buildWorld();
+        $this->base = new CrudReference($this->spec, $this->actors, $this->mysql);
+        $this->seedRecords();
+    }
+
+    // ================================================================ world
+
+    private function buildWorld(): void
+    {
+        $partition = \NewSolari\Core\Support\IdentityModels::partition();
+        $partition::create(['record_id' => self::PA, 'name' => 'CRUD harness A', 'is_active' => true]);
+        $partition::create(['record_id' => self::PB, 'name' => 'CRUD harness B', 'is_active' => true]);
+
+        $this->actors = [
+            'a_owner' => ['id' => 'crud-user-a-owner', 'home' => self::PA, 'system' => false, 'admin_of' => []],
+            'a_member' => ['id' => 'crud-user-a-member', 'home' => self::PA, 'system' => false, 'admin_of' => []],
+            'a_admin' => ['id' => 'crud-user-a-admin', 'home' => self::PA, 'system' => false, 'admin_of' => [self::PA]],
+            'b_member' => ['id' => 'crud-user-b-member', 'home' => self::PB, 'system' => false, 'admin_of' => []],
+            'sys' => ['id' => 'crud-user-system', 'home' => self::PA, 'system' => true, 'admin_of' => []],
+        ];
+        $userModel = \NewSolari\Core\Support\IdentityModels::user();
+        foreach ($this->actors as $name => $a) {
+            $user = $userModel::create([
+                'record_id' => $a['id'], 'partition_id' => $a['home'], 'username' => 'crud_'.$name,
+                'email' => 'crud_'.$name.'@example.com', 'password_hash' => 'unused', 'is_active' => true,
+            ]);
+            $user->partitions()->attach($a['home']);
+            if ($a['system']) {
+                $user->setSystemUser(true);
+            }
+        }
+
+        // the module's permissions, per partition, through a members group; partitions.admin through
+        // an admins group of A
+        $groupModel = \NewSolari\Identity\Models\Group::class;
+        $permissionModel = \NewSolari\Identity\Models\Permission::class;
+        foreach ([self::PA => ['a_owner', 'a_member', 'a_admin'], self::PB => ['b_member']] as $pid => $members) {
+            $group = $groupModel::create(['record_id' => "crud-group-{$pid}", 'name' => 'CRUD members', 'partition_id' => $pid, 'is_active' => true]);
+            foreach (['create', 'read', 'update', 'delete', 'export', 'manage'] as $action) {
+                $permission = $permissionModel::create([
+                    'record_id' => "crud-perm-{$pid}-{$action}", 'name' => $this->spec->permissionPrefix.'.'.$action,
+                    'permission_type' => ucfirst($action), 'entity_type' => $this->spec->module, 'partition_id' => $pid,
+                ]);
+                $group->assignPermission($permission->record_id);
+            }
+            foreach ($members as $member) {
+                $group->addUser($this->actors[$member]['id']);
+            }
+        }
+        $admins = $groupModel::create(['record_id' => 'crud-group-admins', 'name' => 'CRUD admins', 'partition_id' => self::PA, 'is_active' => true]);
+        $adminPermission = $permissionModel::create([
+            'record_id' => 'crud-perm-partitions-admin', 'name' => 'partitions.admin', 'permission_type' => 'Admin',
+            'entity_type' => 'Partition', 'partition_id' => self::PA,
+        ]);
+        $admins->assignPermission($adminPermission->record_id);
+        $admins->addUser($this->actors['a_admin']['id']);
+    }
+
+    /** Four records through the API: A's owner private, A's member public, B's member one of each. */
+    private function seedRecords(): void
+    {
+        $plan = [['a_owner', false], ['a_member', true], ['b_member', false], ['b_member', true]];
+        // a word of its own in each seed's text fields, so a search can match one record alone
+        $tokens = ['qoph', 'resh', 'shin', 'tav'];
+        foreach ($plan as $i => [$actor, $public]) {
+            $body = $this->spec->seedBody;
+            foreach ($this->spec->fields as $f) {
+                if (isset($body[$f->name]) && is_string($body[$f->name])
+                    && in_array($f->kind, [CrudField::STRING, CrudField::TEXT, CrudField::RICH], true)
+                    && ($f->max === null || mb_strlen($body[$f->name]) + 5 <= $f->max)) {
+                    $body[$f->name] .= ' '.$tokens[$i];
+                }
+            }
+            $body[$this->spec->privacyField] = $public;
+            $outcomes = [];
+            foreach ($body as $k => $v) {
+                $outcomes[$k] = ['ok', $v];
+            }
+            $partition = $this->actors[$actor]['home'];
+            $eval = $this->base->evaluate('create', $outcomes, null, $partition, null);
+            $this->assertTrue($eval['ok'], 'the spec\'s seed body is not valid by its own rules: '.implode('; ', $eval['reasons']));
+            [$status, $json, $text] = $this->send($actor, null, 'POST', $this->spec->basePath, $body);
+            $item = $json['result'][$this->spec->itemKey] ?? null;
+            $this->assertSame(201, $status, "seed create as {$actor} answered {$status}: ".substr($text, 0, 800));
+            $this->assertIsArray($item, 'seed create: no result.'.$this->spec->itemKey.': '.substr($text, 0, 800));
+            $id = (string) $item['record_id'];
+            $this->base->records[$id] = [
+                'partition' => $partition, 'owner' => $this->actors[$actor]['id'], 'updated_by' => $this->actors[$actor]['id'],
+                'fields' => $eval['values'], 'deleted' => false, 'deleted_by' => null,
+            ];
+            $this->base->order[] = $id;
+        }
+    }
+
+    // ================================================================ the property
+
+    /**
+     * Run $normal sequences (scaled in deep mode); fail with the shrunk counterexample. Every
+     * outcome in $mustReach (e.g. "update 403") must occur at least once in the run, so the
+     * generator is shown to reach the refusals it is meant to test.
+     *
+     * @param  list<string>  $mustReach
+     */
+    protected function runCrudProperty(int $normal, array $mustReach = self::MUST_REACH): void
+    {
+        $seed = self::masterSeed();
+        $count = self::iterations($normal);
+        $master = new CrudRandom($seed);
+        $steps = 0;
+        $this->reached = [];
+        if ($this->spec->forbiddenStatus !== 403) { // the module answers no 403 (it hides the record)
+            $mustReach = array_values(array_filter($mustReach, fn (string $o) => ! str_ends_with($o, ' 403')));
+        }
+        // at least $count sequences; then on (up to 4x) while a required outcome is still unreached,
+        // so a seed that happens to miss a rare outcome (a member reading another's private record)
+        // does not pass for the wrong reason or fail for no reason
+        for ($i = 0; $i < $count || ($i < 4 * $count && array_diff($mustReach, array_keys($this->reached)) !== []); $i++) {
+            $caseSeed = $master->seed();
+            $commands = $this->decode($caseSeed);
+            foreach ($commands as $c) {
+                $this->reached['steps '.$c['op']] = ($this->reached['steps '.$c['op']] ?? 0) + 1;
+            }
+            $result = $this->runCase($commands, true);
+            $steps += count($commands);
+            if ($result['failure'] !== null) {
+                $this->fail($this->report($seed, $caseSeed, $i, $commands, $result));
+            }
+        }
+        $missing = array_values(array_filter($mustReach, fn (string $o) => ! isset($this->reached[$o])));
+        $this->assertSame([], $missing, "{$this->spec->module}: the generated sequences never reached these outcomes, so the property did not test them (seed {$seed}, {$i} sequences): ".implode(', ', $missing)
+            ."\nreached: ".json_encode($this->reached));
+        $this->addToAssertionCount($steps);
+    }
+
+    /** Outcomes every module's run must reach. */
+    public const MUST_REACH = [
+        'create 201', 'create 422', 'show 200', 'show 403', 'show 404', 'update 200', 'update 422',
+        'update 403', 'update 404', 'delete 200', 'delete 404', 'restore', 'list 200', 'search 200',
+        'export 200', 'cross-partition 404', 'null cleared', 'list hit', 'search hit', 'search miss',
+    ];
+
+    protected static function masterSeed(): int
+    {
+        $seed = getenv('ERIS_SEED') ?: getenv('PBT_SEED') ?: self::DEFAULT_SEED;
+        if ($seed === 'random') {
+            $seed = (int) (microtime(true) * 1000000);
+        }
+
+        return abs((int) $seed);
+    }
+
+    protected static function iterations(int $normal): int
+    {
+        $deep = (int) (getenv('PBT_ITERATIONS') ?: 0);
+
+        return $deep <= 0 ? $normal : max($normal, (int) ceil($normal * $deep / self::STANDARD_ITERATIONS));
+    }
+
+    // ================================================================ generation
+
+    /**
+     * One command sequence from one seed. Commands name records by slot (the n-th record of the
+     * sequence's model, modulo their number), so removing an earlier step while shrinking keeps
+     * every later one meaningful.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function decode(int $caseSeed): array
+    {
+        $r = new CrudRandom($caseSeed);
+        $length = $r->int(1, $this->spec->maxSteps);
+        $commands = [];
+        for ($k = 0; $k < $length; $k++) {
+            $op = $k === 0 && $r->chance(0.6) ? 'create' : $r->weighted([
+                'create' => 23, 'show' => 11, 'update' => 24, 'delete' => 9, 'restore' => 6, 'list' => 10, 'search' => 11, 'export' => 6,
+            ]);
+            $commands[] = $this->decodeCommand($op, $r);
+        }
+
+        return $commands;
+    }
+
+    /** @return array<string, mixed> */
+    private function decodeCommand(string $op, CrudRandom $r): array
+    {
+        $actor = $r->weighted(['a_owner' => 30, 'a_member' => 18, 'a_admin' => 14, 'b_member' => 16, 'sys' => 22]);
+        $header = $actor === 'sys' ? $r->pick([null, 'A', 'B', 'B']) : ($r->chance(0.25) ? 'own' : null);
+        $cmd = ['op' => $op, 'actor' => $actor, 'header' => $header];
+        $target = $r->chance(0.88) ? ['slot', $r->int(0, 999)] : ['unknown', self::uuid($r)];
+        switch ($op) {
+            case 'create':
+            case 'update':
+                [$cmd['body'], $cmd['outcomes']] = $this->decodeBody($op, $r);
+                $cmd['inject'] = $r->chance(0.3) ? $this->decodeInjection($r) : [];
+                // a system user passes the middleware's partition_id check: only the plugin keeps
+                // its body from naming (create) or moving to (update) another partition
+                if ($actor === 'sys' && $r->chance(0.35)) {
+                    $cmd['inject'][] = ['partition_id', 'other'];
+                }
+                if ($op === 'update') {
+                    $cmd['target'] = $target;
+                }
+                break;
+            case 'show':
+            case 'delete':
+            case 'restore':
+                $cmd['target'] = $target;
+                break;
+            case 'list':
+                $cmd['filter'] = $this->decodeFilter($r);
+                break;
+            case 'search':
+                $cmd['term'] = $r->weighted(['fragment' => 46, 'word' => 30, 'wild' => 12, 'blank' => 6, 'long' => 6]) === 'fragment'
+                    ? ['fragment', $r->int(0, 999), $r->int(0, 99), $r->int(0, 999), $r->int(1, 6)]
+                    : $r->pick([['word', $r->pick(CrudField::WORDS)], ['word', $r->pick(CrudField::PLAIN_WORDS)],
+                        ['wild', $r->pick(['%', '_', '\\', 'y%', 'r_s', '%a', '\\s'])], ['blank', $r->pick(['', '   '])], ['long', self::SEARCH_MAX + $r->int(0, 1)]]);
+                break;
+            case 'export':
+                $cmd['format'] = $r->weighted(['json' => 45, 'csv' => 40, 'xml' => 15]);
+                break;
+        }
+
+        return $cmd;
+    }
+
+    /**
+     * @return array{0: array<string, mixed>, 1: array<string, array{0: string, 1?: mixed}>}
+     */
+    private function decodeBody(string $op, CrudRandom $r): array
+    {
+        $body = [];
+        $outcomes = [];
+        foreach ($this->spec->fields as $f) {
+            if ($op === 'create' ? ! $f->creatable : ! $f->updatable) {
+                continue;
+            }
+            $p = $op === 'create' ? ($f->requiredOnCreate ? 0.93 : 0.55) : 0.3;
+            if (! $r->chance($p)) {
+                continue;
+            }
+            [$value, $outcome] = $f->generate($r, $op);
+            $body[$f->name] = $value;
+            $outcomes[$f->name] = $outcome;
+        }
+
+        return [$body, $outcomes];
+    }
+
+    /**
+     * Keys only the server sets, sent anyway (each must be ignored).
+     *
+     * @return list<array{0: string, 1: mixed}>
+     */
+    private function decodeInjection(CrudRandom $r): array
+    {
+        $out = [];
+        for ($n = $r->int(1, 2); $n > 0; $n--) {
+            $out[] = $r->pick([
+                ['partition_id', 'other'], ['partition_id', 'same'], ['created_by', $r->pick(array_keys($this->actors))],
+                ['updated_by', $r->pick(array_keys($this->actors))], ['record_id', ['slot', $r->int(0, 999)]],
+                ['record_id', ['fresh', self::uuid($r)]], ['deleted', true], ['deleted_by', 'b_member'],
+                ['zz_not_a_field', 'x'], ['_partition_context', 'other'],
+                ...$this->spec->extraInjections, ...$this->spec->extraInjections,
+            ]);
+        }
+
+        return $out;
+    }
+
+    /** @return array<string, string> */
+    private function decodeFilter(CrudRandom $r): array
+    {
+        $enums = array_values(array_filter($this->spec->fields, fn (CrudField $f) => $f->listFilter && $f->kind === CrudField::ENUM));
+        $hidden = array_values(array_filter($this->spec->fields, fn (CrudField $f) => $f->hidden));
+        $kind = $r->weighted(['none' => 34, 'privacy' => 24, 'enum' => $enums === [] ? 0 : 16, 'unknown' => 10,
+            'meta' => $this->spec->sourceTracking ? 16 : 0, 'hidden' => $hidden === [] ? 0 : 8]);
+
+        return match ($kind) {
+            'privacy' => [$this->spec->privacyField => $r->pick(['true', 'false', '1', '0', 'yes', 'no', 'maybe'])],
+            'enum' => (function () use ($r, $enums) {
+                $f = $r->pick($enums);
+
+                return [$f->name => $r->pick($f->values)];
+            })(),
+            'unknown' => ['zz_not_a_column' => '1'],
+            // a hidden column is no filter (a guess at its value must learn nothing)
+            'hidden' => [$r->pick($hidden)->name => $r->pick(['guess', ''])],
+            'meta' => ['exclude_meta_app' => $r->pick(['true', 'false', '1', '0', 'maybe'])],
+            default => [],
+        };
+    }
+
+    private static function uuid(CrudRandom $r): string
+    {
+        $hex = '';
+        for ($i = 0; $i < 32; $i++) {
+            $hex .= dechex($r->int(0, 15));
+        }
+
+        return substr($hex, 0, 8).'-'.substr($hex, 8, 4).'-4'.substr($hex, 13, 3).'-a'.substr($hex, 17, 3).'-'.substr($hex, 20, 12);
+    }
+
+    // ================================================================ running a sequence
+
+    /**
+     * Run the commands in a savepoint rolled back afterwards.
+     *
+     * @param  list<array<string, mixed>>  $commands
+     * @return array{failure: ?array{step: int, signature: string, message: string}, lines: list<string>, logged: list<string>}
+     */
+    private function runCase(array $commands, bool $count): array
+    {
+        return self::rolledBack(function () use ($commands, $count) {
+            $m = clone $this->base;
+            $lines = [];
+            foreach ($commands as $k => $cmd) {
+                $this->logged = [];
+                try {
+                    [$line, $outcomes] = $this->execute($cmd, $m);
+                    $lines[] = $line;
+                    $this->compareDatabase($m);
+                    if ($count) {
+                        foreach ($outcomes as $o) {
+                            $this->reached[$o] = ($this->reached[$o] ?? 0) + 1;
+                        }
+                    }
+                } catch (CrudMismatch $e) {
+                    if (count($lines) === $k) { // the step itself failed (else: the table check after it)
+                        $lines[] = $e->transcript !== '' ? $e->transcript : '(step '.($k + 1).')';
+                    }
+
+                    return ['failure' => ['step' => $k, 'signature' => $e->signature, 'message' => $e->getMessage()], 'lines' => $lines, 'logged' => $this->logged];
+                }
+            }
+
+            return ['failure' => null, 'lines' => $lines, 'logged' => []];
+        });
+    }
+
+    /**
+     * Execute one command against the app and the model, and check the answer.
+     *
+     * @param  array<string, mixed>  $cmd
+     * @return array{0: string, 1: list<string>} the transcript line, the outcomes reached
+     */
+    private function execute(array $cmd, CrudReference $m): array
+    {
+        $op = $cmd['op'];
+        if ($op === 'restore') {
+            return $this->opRestore($cmd, $m);
+        }
+        $actor = $cmd['actor'];
+        $header = match ($cmd['header']) {
+            'A' => self::PA, 'B' => self::PB, 'own' => $this->actors[$actor]['home'], default => null,
+        };
+        $partition = $m->workingPartition($actor, $header);
+        $who = $actor.($header !== null ? '@'.($header === self::PA ? 'A' : 'B') : '');
+
+        return match ($op) {
+            'create' => $this->opCreate($cmd, $m, $actor, $header, $partition, $who),
+            'show' => $this->opShow($cmd, $m, $actor, $header, $partition, $who),
+            'update' => $this->opUpdate($cmd, $m, $actor, $header, $partition, $who),
+            'delete' => $this->opDelete($cmd, $m, $actor, $header, $partition, $who),
+            'list' => $this->opListRecords($cmd, $m, $actor, $header, $partition, $who),
+            'search' => $this->opSearch($cmd, $m, $actor, $header, $partition, $who),
+            'export' => $this->opExport($cmd, $m, $actor, $header, $partition, $who),
+        };
+    }
+
+    /** @return array{0: string, 1: list<string>} */
+    private function opCreate(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        $eval = $m->evaluate('create', $cmd['outcomes'], null, $partition, null);
+        [$body, $injected] = $this->withInjection($cmd['body'], $cmd['inject'], $m, $partition);
+        [$status, $json, $text] = $this->send($actor, $header, 'POST', $this->spec->basePath, $body);
+        $line = "{$who} POST /{$this->spec->basePath} ".self::short($body)." -> {$status}";
+        $refusal = $this->partitionInputRefusal($actor, $header, $injected, $partition);
+        $this->expectStatus('create', $status, [$refusal ?? ($eval['ok'] ? 201 : 422)], $line, $text, $refusal !== null ? ['partition_id names another partition'] : $eval['reasons']);
+        $outcomes = ["create {$status}"];
+        if ($status === 201) {
+            $item = $json['result'][$this->spec->itemKey] ?? null;
+            if (! is_array($item) || ! is_string($item['record_id'] ?? null)) {
+                throw new CrudMismatch('create:shape', "201 without result.{$this->spec->itemKey}.record_id: ".substr($text, 0, 600), $line);
+            }
+            $id = $item['record_id'];
+            if (isset($m->records[$id]) || (isset($injected['record_id']) && $injected['record_id'] === $id)) {
+                throw new CrudMismatch('create:id', "the new record took the id {$id}, which the body named or another record has (record_id is the server's)", $line);
+            }
+            $rec = ['partition' => $partition, 'owner' => $this->actors[$actor]['id'], 'updated_by' => $this->actors[$actor]['id'],
+                'fields' => $eval['values'], 'deleted' => false, 'deleted_by' => null];
+            // Eloquent's create() returns the attributes it was given: a field the request did not
+            // send and the plugin did not set (a column default) may be absent from this response;
+            // the table comparison below checks what was stored
+            $this->checkItem('create', $item, $id, $rec, $line, array_diff(array_map(fn (CrudField $f) => $f->name, $this->spec->fields), array_keys($cmd['outcomes'])));
+            $m->records[$id] = $rec;
+            $m->order[] = $id;
+            $line .= ' #'.(count($m->order) - 1);
+            if ($partition !== $this->actors[$actor]['home']) {
+                $outcomes[] = 'create in the selected partition';
+            }
+        }
+
+        return [$line, $outcomes];
+    }
+
+    /** @return array{0: string, 1: list<string>} */
+    private function opShow(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        [$id, $label] = $this->resolveTarget($cmd['target'], $m);
+        $expected = $m->readStatus($actor, $partition, $id);
+        [$status, $json, $text] = $this->send($actor, $header, 'GET', $this->spec->basePath.'/'.$id);
+        $line = "{$who} GET /{$this->spec->basePath}/{$label} -> {$status}";
+        $this->expectStatus('show', $status, [$expected], $line, $text, []);
+        if ($status === 200) {
+            $item = $json['result'][$this->spec->itemKey] ?? null;
+            if (! is_array($item)) {
+                throw new CrudMismatch('show:shape', 'no result.'.$this->spec->itemKey.': '.substr($text, 0, 600), $line);
+            }
+            $this->checkItem('show', $item, $id, $m->records[$id], $line);
+        }
+
+        return [$line, ["show {$status}", ...$this->crossOutcome($m, $id, $partition, $status)]];
+    }
+
+    /** @return array{0: string, 1: list<string>} */
+    private function opUpdate(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        [$id, $label] = $this->resolveTarget($cmd['target'], $m);
+        $rec = $m->records[$id] ?? null;
+        $lookup = $m->writeStatus($actor, $partition, $id);
+        $eval = $m->evaluate('update', $cmd['outcomes'], $rec['fields'] ?? null, $rec['partition'] ?? $partition, $id);
+        if ($lookup === 200) {
+            $allowed = [$eval['ok'] ? 200 : 422];
+        } else {
+            $allowed = [$lookup];
+            if (! $eval['ok'] && $this->spec->validatesBeforeLookup) {
+                $allowed[] = 422;
+            }
+        }
+        [$body, $injected] = $this->withInjection($cmd['body'], $cmd['inject'], $m, $partition);
+        [$status, $json, $text] = $this->send($actor, $header, 'PUT', $this->spec->basePath.'/'.$id, $body);
+        $line = "{$who} PUT /{$this->spec->basePath}/{$label} ".self::short($body)." -> {$status}";
+        $refusal = $this->partitionInputRefusal($actor, $header, $injected, $partition);
+        if ($refusal !== null) {
+            $allowed = [$refusal];
+        }
+        $this->expectStatus('update', $status, $allowed, $line, $text, $refusal !== null ? ['partition_id names another partition'] : $eval['reasons']);
+        $outcomes = ["update {$status}", ...$this->crossOutcome($m, $id, $partition, $status)];
+        if ($status === 200 && $rec !== null) {
+            $after = $rec;
+            $after['fields'] = $eval['values'];
+            $after['updated_by'] = $this->actors[$actor]['id'];
+            $item = $json['result'][$this->spec->itemKey] ?? null;
+            if (! is_array($item)) {
+                throw new CrudMismatch('update:shape', 'no result.'.$this->spec->itemKey.': '.substr($text, 0, 600), $line);
+            }
+            $this->checkItem('update', $item, $id, $after, $line);
+            foreach ($cmd['outcomes'] as $name => $o) {
+                if ($o[0] === 'null' && $rec['fields'][$name] !== null && $after['fields'][$name] === null) {
+                    $outcomes[] = 'null cleared';
+                }
+            }
+            $m->records[$id] = $after;
+        }
+
+        return [$line, $outcomes];
+    }
+
+    /** @return array{0: string, 1: list<string>} */
+    private function opDelete(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        [$id, $label] = $this->resolveTarget($cmd['target'], $m);
+        $expected = $m->writeStatus($actor, $partition, $id);
+        [$status, , $text] = $this->send($actor, $header, 'DELETE', $this->spec->basePath.'/'.$id);
+        $line = "{$who} DELETE /{$this->spec->basePath}/{$label} -> {$status}";
+        $this->expectStatus('delete', $status, [$expected], $line, $text, []);
+        if ($status === 200) {
+            $m->records[$id]['deleted'] = true;
+            $m->records[$id]['deleted_by'] = $this->actors[$actor]['id'];
+        }
+
+        return [$line, ["delete {$status}", ...$this->crossOutcome($m, $id, $partition, $status)]];
+    }
+
+    /**
+     * A deleted record restored through the model's own restore(): no HTTP route restores a
+     * mini-app record (an administrator's console or a future trash view would).
+     *
+     * @return array{0: string, 1: list<string>}
+     */
+    private function opRestore(array $cmd, CrudReference $m): array
+    {
+        // a deleted record when there is one (the slot picks among them), else the slot's record
+        $deleted = array_values(array_filter($m->order, fn (string $id) => $m->records[$id]['deleted']));
+        if ($deleted !== [] && $cmd['target'][0] === 'slot') {
+            $id = $deleted[(int) $cmd['target'][1] % count($deleted)];
+            $label = '#'.array_search($id, $m->order, true);
+        } else {
+            [$id, $label] = $this->resolveTarget($cmd['target'], $m);
+        }
+        $line = "restore {$label} (model)";
+        if (! isset($m->records[$id])) {
+            return [$line.' - no such record', []];
+        }
+        self::forgetUser();
+        $class = $this->spec->modelClass;
+        $entity = $class::withoutGlobalScopes()->find($id);
+        if ($entity === null) {
+            throw new CrudMismatch('restore:missing', "the record {$id} is gone from the table (a delete must keep the row)", $line);
+        }
+        $wasDeleted = $m->records[$id]['deleted'];
+        $entity->restore();
+        $m->records[$id]['deleted'] = false;
+        $m->records[$id]['deleted_by'] = null;
+
+        return [$line, [$wasDeleted ? 'restore' : 'restore live']];
+    }
+
+    /** @return array{0: string, 1: list<string>} */
+    private function opListRecords(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        $filter = $cmd['filter'];
+        $query = ['per_page' => 100] + $filter;
+        [$status, $json, $text] = $this->send($actor, $header, 'GET', $this->spec->basePath.'?'.http_build_query($query));
+        $line = "{$who} GET /{$this->spec->basePath}?".http_build_query($filter)." -> {$status}";
+        $expectedIds = $this->filtered($m, $actor, $partition, $filter);
+        $this->expectStatus('list', $status, [$expectedIds === null ? 422 : 200], $line, $text, []);
+        $outcomes = ["list {$status}"];
+        if ($status === 200) {
+            $items = $json['result'][$this->spec->listKey] ?? null;
+            $this->checkItems('list', $items, (array) $expectedIds, $m, $line, $text);
+            if (($json['result']['pagination']['total'] ?? null) !== count((array) $expectedIds)) {
+                throw new CrudMismatch('list:total', 'pagination.total is '.json_encode($json['result']['pagination']['total'] ?? null).', expected '.count((array) $expectedIds), $line);
+            }
+            if ($expectedIds !== []) {
+                $outcomes[] = 'list hit';
+            }
+        }
+
+        return [$line, $outcomes];
+    }
+
+    /**
+     * The ids a list with this filter shows (null: the filter is refused, 422).
+     *
+     * @param  array<string, string>  $filter
+     * @return list<string>|null
+     */
+    private function filtered(CrudReference $m, string $actor, string $partition, array $filter): ?array
+    {
+        $ids = $m->visible($actor, $partition);
+        foreach ($filter as $key => $value) {
+            if ($key === $this->spec->privacyField) {
+                $want = self::booleanText($value);
+                $ids = $want === null ? [] : array_values(array_filter($ids, fn ($id) => $m->records[$id]['fields'][$key] === $want));
+            } elseif ($key === 'exclude_meta_app') {
+                $want = self::booleanText($value);
+                if ($want === null) {
+                    return null;
+                }
+                if ($want) {
+                    $ids = array_values(array_filter($ids, fn ($id) => ($m->records[$id]['fields']['source_plugin'] ?? null) === null));
+                }
+            } elseif ($key !== 'zz_not_a_column' && ! $this->spec->field($key)->hidden) {
+                $ids = array_values(array_filter($ids, fn ($id) => $m->records[$id]['fields'][$key] === $value));
+            }
+        }
+
+        return $ids;
+    }
+
+    /** A query-string boolean ('1' 'true' 'on' 'yes' / '0' 'false' 'off' 'no'), else null. */
+    private static function booleanText(string $value): ?bool
+    {
+        $v = strtolower($value);
+
+        return in_array($v, ['1', 'true', 'on', 'yes'], true) ? true : (in_array($v, ['0', 'false', 'off', 'no'], true) ? false : null);
+    }
+
+    /** @return array{0: string, 1: list<string>} */
+    private function opSearch(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        $term = $this->resolveTerm($cmd['term'], $m);
+        [$status, $json, $text] = $this->send($actor, $header, 'GET', $this->spec->basePath.'/search?'.http_build_query(['q' => $term, 'per_page' => 100]));
+        $line = "{$who} GET /{$this->spec->basePath}/search?q=".self::short($term)." -> {$status}";
+        $trimmed = trim($term, " \t\n\r\0\x0B\f");
+        if (($trimmed === '' && ! $this->spec->blankSearchListsAll) || ($this->spec->searchTermLimit && strlen($trimmed) > self::SEARCH_MAX)) {
+            $this->expectStatus('search', $status, [400], $line, $text, [$trimmed === '' ? 'blank term' : 'term too long']);
+
+            return [$line, ["search {$status}"]];
+        }
+        $expectedIds = array_values(array_filter($m->visible($actor, $partition), fn ($id) => $m->matches($id, $trimmed)));
+        $this->expectStatus('search', $status, [200], $line, $text, []);
+        $this->checkItems('search', $json['result'][$this->spec->searchKey ?? $this->spec->listKey] ?? null, $expectedIds, $m, $line, $text);
+        $hits = array_values(array_filter($m->order, fn ($id) => ! $m->records[$id]['deleted'] && $m->matches($id, $trimmed)));
+
+        return [$line, ['search 200', $expectedIds !== [] ? 'search hit' : ($hits !== [] ? 'search miss' : 'search none')]];
+    }
+
+    /** @param array<int, mixed> $term */
+    private function resolveTerm(array $term, CrudReference $m): string
+    {
+        switch ($term[0]) {
+            case 'word':
+                $word = (string) $term[1];
+                // only ASCII terms (an ASCII term matches alike on every collation); wildcards only
+                // where LIKE escapes them
+                if (preg_match('/[^\x20-\x7E]/', $word) || (! $this->likeEscapes && preg_match('/[%_\\\\]/', $word))) {
+                    return 'alpha';
+                }
+
+                return $word;
+            case 'wild':
+                return $this->likeEscapes ? (string) $term[1] : 'echo';
+            case 'blank':
+                return (string) $term[1];
+            case 'long':
+                return str_repeat('a', (int) $term[1]);
+        }
+        // a piece of a stored search text: an ASCII run of one of a record's haystacks
+        if ($m->order === []) {
+            return 'alpha';
+        }
+        $id = $m->order[$term[1] % count($m->order)];
+        $hay = $m->haystacks($id);
+        if ($hay === []) {
+            return 'alpha';
+        }
+        $text = $hay[$term[2] % count($hay)];
+        preg_match_all('/[\x21-\x7E](?:[\x20-\x7E]*[\x21-\x7E])?/', $text, $runs);
+        $runs = $runs[0];
+        if (! $this->likeEscapes) {
+            $runs = array_values(array_filter(array_map(fn ($s) => trim((string) preg_replace('/[%_\\\\]/', '', $s)), $runs), fn ($s) => $s !== ''));
+        }
+        if ($runs === []) {
+            return 'alpha';
+        }
+        $run = $runs[$term[3] % count($runs)];
+        $len = min((int) $term[4], strlen($run));
+        $start = $term[3] % (strlen($run) - $len + 1);
+
+        return substr($run, $start, $len);
+    }
+
+    /** @return array{0: string, 1: list<string>} */
+    private function opExport(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        $format = $cmd['format'];
+        [$status, $json, $text] = $this->send($actor, $header, 'GET', $this->spec->basePath.'/export?format='.$format);
+        $line = "{$who} GET /{$this->spec->basePath}/export?format={$format} -> {$status}";
+        if (! in_array($format, $this->spec->exportFormats, true)) {
+            $this->expectStatus('export', $status, [400], $line, $text, ['format not offered']);
+
+            return [$line, ["export {$status}"]];
+        }
+        $this->expectStatus('export', $status, [200], $line, $text, []);
+        $expectedIds = $m->visible($actor, $partition);
+        $data = $json['result']['export']['data'] ?? null;
+        if ($format === 'json') {
+            $this->checkItems('export', $data, $expectedIds, $m, $line, $text);
+        } else {
+            if (! is_string($data)) {
+                throw new CrudMismatch('export:shape', 'no result.export.data CSV text: '.substr($text, 0, 600), $line);
+            }
+            $handle = fopen('php://memory', 'r+');
+            fwrite($handle, $data);
+            rewind($handle);
+            $rows = [];
+            while (($row = fgetcsv($handle, null, ',', '"', '')) !== false) {
+                $rows[] = $row;
+            }
+            fclose($handle);
+            array_shift($rows); // the header
+            $got = $this->spec->csvIdFirst ? array_map(fn ($row) => (string) ($row[0] ?? ''), $rows) : [];
+            if (count($rows) !== count($expectedIds) || ($this->spec->csvIdFirst && self::sorted($got) !== self::sorted($expectedIds))) {
+                throw new CrudMismatch('export:csv', 'CSV rows '.json_encode($got).', expected the ids '.json_encode($expectedIds), $line);
+            }
+        }
+
+        return [$line, ["export {$status}"]];
+    }
+
+    // ================================================================ checks
+
+    /** @param list<int> $allowed @param list<string> $why */
+    private function expectStatus(string $op, int $status, array $allowed, string $line, string $text, array $why): void
+    {
+        if (! in_array($status, $allowed, true)) {
+            $kind = $status >= 500 ? '5xx' : 'status';
+            throw new CrudMismatch("{$op}:{$kind}:".implode('|', $allowed)."->{$status}",
+                "expected ".implode(' or ', $allowed).($why !== [] ? ' ('.implode('; ', $why).')' : '').", got {$status}: ".substr($text, 0, 700), $line);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $item
+     * @param  array{partition: string, owner: string, updated_by: string, fields: array<string, mixed>, deleted: bool, deleted_by: ?string}  $rec
+     * @param  list<string>  $mayLack  fields the response may leave out
+     */
+    private function checkItem(string $op, array $item, string $id, array $rec, string $line, array $mayLack = []): void
+    {
+        $diff = [];
+        if (($item['record_id'] ?? null) !== $id) {
+            $diff[] = 'record_id '.json_encode($item['record_id'] ?? null);
+        }
+        if (array_key_exists('partition_id', $item) && $item['partition_id'] !== $rec['partition']) {
+            $diff[] = 'partition_id '.json_encode($item['partition_id']).' (expected '.$rec['partition'].')';
+        }
+        if (array_key_exists('created_by', $item) && $item['created_by'] !== $rec['owner']) {
+            $diff[] = 'created_by '.json_encode($item['created_by']).' (expected '.$rec['owner'].')';
+        }
+        foreach ($this->spec->fields as $f) {
+            if ($f->hidden) {
+                if (array_key_exists($f->name, $item)) {
+                    $diff[] = "{$f->name} is hidden but in the response";
+                }
+
+                continue;
+            }
+            if ($f->tableOnly) {
+                continue;
+            }
+            if (! array_key_exists($f->name, $item)) {
+                if (! in_array($f->name, $mayLack, true)) {
+                    $diff[] = "{$f->name} missing";
+                }
+            } elseif (! $f->same($rec['fields'][$f->name], $item[$f->name])) {
+                $diff[] = "{$f->name} ".self::short($item[$f->name]).' (expected '.self::short($rec['fields'][$f->name]).')'.($f->note !== '' ? " [{$f->note}]" : '');
+            }
+        }
+        if ($diff !== []) {
+            throw new CrudMismatch("{$op}:item", "record {$id} in the response: ".implode('; ', $diff), $line);
+        }
+    }
+
+    /**
+     * @param  mixed  $items  the response's list
+     * @param  list<string>  $expectedIds
+     */
+    private function checkItems(string $op, mixed $items, array $expectedIds, CrudReference $m, string $line, string $text): void
+    {
+        if (! is_array($items)) {
+            throw new CrudMismatch("{$op}:shape", 'no list in the response: '.substr($text, 0, 600), $line);
+        }
+        $got = [];
+        foreach ($items as $item) {
+            $got[] = is_array($item) ? (string) ($item['record_id'] ?? '?') : '?';
+        }
+        if (self::sorted($got) !== self::sorted($expectedIds)) {
+            $extra = array_values(array_diff($got, $expectedIds));
+            $missing = array_values(array_diff($expectedIds, $got));
+            $describe = fn (array $ids) => implode(', ', array_map(fn ($id) => $this->describe($m, $id), $ids));
+            throw new CrudMismatch("{$op}:ids", 'listed '.count($got).', expected '.count($expectedIds)
+                .($extra !== [] ? '; not expected: '.$describe($extra) : '').($missing !== [] ? '; missing: '.$describe($missing) : '')
+                .(count($got) !== count(array_unique($got)) ? '; duplicates' : ''), $line);
+        }
+        foreach ($items as $item) {
+            $this->checkItem($op, $item, (string) $item['record_id'], $m->records[(string) $item['record_id']], $line);
+        }
+    }
+
+    private function describe(CrudReference $m, string $id): string
+    {
+        $rec = $m->records[$id] ?? null;
+        if ($rec === null) {
+            return "{$id} (not in the model)";
+        }
+        $slot = array_search($id, $m->order, true);
+        $owner = array_search($rec['owner'], array_map(fn ($a) => $a['id'], $this->actors), true);
+
+        return "#{$slot} ({$owner}'s, ".($rec['partition'] === self::PA ? 'A' : 'B').', '.($rec['fields'][$this->spec->privacyField] ? 'public' : 'private')
+            .($rec['deleted'] ? ', deleted' : '').')';
+    }
+
+    /** The whole table against the model: no row more or less, every column the model knows. */
+    private function compareDatabase(CrudReference $m): void
+    {
+        $rows = [];
+        foreach (DB::table($this->spec->table)->get() as $row) {
+            $rows[(string) $row->record_id] = (array) $row;
+        }
+        $extra = array_diff(array_keys($rows), array_keys($m->records));
+        $missing = array_diff(array_keys($m->records), array_keys($rows));
+        if ($extra !== [] || $missing !== []) {
+            throw new CrudMismatch('db:rows', 'table '.$this->spec->table.': '.($extra !== [] ? 'rows the model does not have: '.json_encode(array_map(fn ($id) => $rows[$id], array_values($extra)), JSON_UNESCAPED_UNICODE).' ' : '')
+                .($missing !== [] ? 'rows missing: '.implode(', ', $missing) : ''), '');
+        }
+        foreach ($m->records as $id => $rec) {
+            $row = $rows[$id];
+            $diff = [];
+            foreach (['partition_id' => $rec['partition'], 'created_by' => $rec['owner'], 'updated_by' => $rec['updated_by']] as $col => $want) {
+                if (array_key_exists($col, $row) && $row[$col] !== $want) {
+                    $diff[] = "{$col} ".json_encode($row[$col])." (expected {$want})";
+                }
+            }
+            if ((bool) $row['deleted'] !== $rec['deleted']) {
+                $diff[] = 'deleted '.json_encode($row['deleted']);
+            }
+            if ($this->hasDeletedBy && $row['deleted_by'] !== $rec['deleted_by']) {
+                $diff[] = 'deleted_by '.json_encode($row['deleted_by']).' (expected '.json_encode($rec['deleted_by']).')';
+            }
+            foreach ($this->spec->fields as $f) {
+                if (! array_key_exists($f->name, $row)) {
+                    continue;
+                }
+                if (! $f->same($rec['fields'][$f->name], $row[$f->name])) {
+                    $diff[] = "{$f->name} ".self::short($row[$f->name]).' (expected '.self::short($rec['fields'][$f->name]).')';
+                }
+            }
+            if ($diff !== []) {
+                throw new CrudMismatch('db:row', 'table row '.$this->describe($m, $id).' '.$id.': '.implode('; ', $diff), '');
+            }
+        }
+    }
+
+    /**
+     * AuthenticationMiddleware's rule for a non-system user's body: a partition_id other than the
+     * request's partition is refused before anything runs, 400 (a JWT request always has one: the
+     * header's, else the token's; the 403 branch is for a request with none). A system user's is
+     * ignored (the plugin stores the working partition).
+     *
+     * @param  array<string, mixed>  $injected
+     */
+    private function partitionInputRefusal(string $actor, ?string $header, array $injected, string $partition): ?int
+    {
+        $named = $injected['partition_id'] ?? null;
+        if ($this->actors[$actor]['system'] || ! is_string($named) || $named === '' || $named === $partition) {
+            return null;
+        }
+
+        return 400;
+    }
+
+    /**
+     * When a by-id request names a record of another partition: its 404 is the partition rule.
+     *
+     * @return list<string>
+     */
+    private function crossOutcome(CrudReference $m, string $id, string $partition, int $status): array
+    {
+        $rec = $m->records[$id] ?? null;
+
+        return $rec !== null && ! $rec['deleted'] && $rec['partition'] !== $partition && $status === 404 ? ['cross-partition 404'] : [];
+    }
+
+    // ================================================================ plumbing
+
+    /**
+     * @param  array<int, mixed>  $target
+     * @return array{0: string, 1: string} id, label
+     */
+    private function resolveTarget(array $target, CrudReference $m): array
+    {
+        if ($target[0] === 'unknown' || $m->order === []) {
+            $id = $target[0] === 'unknown' ? (string) $target[1] : '00000000-0000-4000-a000-000000000000';
+
+            return [$id, 'unknown:'.substr($id, 0, 8)];
+        }
+        $slot = (int) $target[1] % count($m->order);
+
+        return [$m->order[$slot], '#'.$slot];
+    }
+
+    /**
+     * The body with the server-owned keys added.
+     *
+     * @param  array<string, mixed>  $body
+     * @param  list<array{0: string, 1: mixed}>  $inject
+     * @return array{0: array<string, mixed>, 1: array<string, mixed>}
+     */
+    private function withInjection(array $body, array $inject, CrudReference $m, string $partition): array
+    {
+        $values = [];
+        foreach ($inject as [$key, $spec]) {
+            $value = match (true) {
+                $spec === 'other' => $partition === self::PA ? self::PB : self::PA,
+                $spec === 'same' => $partition,
+                is_string($spec) && isset($this->actors[$spec]) => $this->actors[$spec]['id'],
+                is_array($spec) && $spec[0] === 'slot' => $this->resolveTarget($spec, $m)[0],
+                is_array($spec) && $spec[0] === 'fresh' => $spec[1],
+                default => $spec,
+            };
+            $body[$key] = $value;
+            $values[$key] = $value;
+        }
+
+        return [$body, $values];
+    }
+
+    /**
+     * Send one request through the kernel, authenticated as production does.
+     *
+     * @param  array<string, mixed>|null  $body
+     * @return array{0: int, 1: array<string, mixed>, 2: string}
+     */
+    protected function send(string $actor, ?string $partitionHeader, string $method, string $uri, ?array $body = null): array
+    {
+        Cache::flush();
+        self::forgetUser();
+        $this->requests++;
+        $server = [
+            'HTTP_ACCEPT' => 'application/json',
+            'HTTP_AUTHORIZATION' => 'Bearer '.$this->token($actor),
+            'REMOTE_ADDR' => '10.77.'.intdiv($this->requests % 60000, 250).'.'.($this->requests % 250 + 1),
+        ];
+        if ($partitionHeader !== null) {
+            $server['HTTP_X_PARTITION_ID'] = $partitionHeader;
+        }
+        $content = null;
+        if ($body !== null) {
+            $server['CONTENT_TYPE'] = 'application/json';
+            $content = (string) json_encode($body, JSON_UNESCAPED_UNICODE);
+        }
+        $this->listening = true;
+        try {
+            $response = $this->call($method, '/'.ltrim($uri, '/'), [], [], [], $server, $content);
+        } finally {
+            $this->listening = false;
+        }
+        $text = (string) $response->getContent();
+        $json = json_decode($text, true);
+
+        return [$response->getStatusCode(), is_array($json) ? $json : [], $text];
+    }
+
+    private function token(string $actor): string
+    {
+        if (! isset($this->tokens[$actor])) {
+            $a = $this->actors[$actor];
+            $now = time();
+            $this->tokens[$actor] = JWT::encode([
+                'iss' => 'https://auth.test.local', 'aud' => 'solari', 'iat' => $now - 60, 'nbf' => $now - 60, 'exp' => $now + 86400,
+                'jti' => (string) Str::uuid(), 'sid' => md5('crud|'.$actor), 'sub' => $a['id'], 'partition_id' => $a['home'],
+                'username' => 'crud_'.$actor, 'is_system_user' => $a['system'], 'is_active' => true,
+            ], $this->privateKey, 'RS256', 'crud-test-key');
+        }
+
+        return $this->tokens[$actor];
+    }
+
+    /** No authenticated user before the next request (as a fresh PHP process starts). */
+    private static function forgetUser(): void
+    {
+        $guard = Auth::guard();
+        if (method_exists($guard, 'forgetUser')) {
+            $guard->forgetUser();
+        }
+    }
+
+    /** @param list<string> $ids @return list<string> */
+    private static function sorted(array $ids): array
+    {
+        sort($ids);
+
+        return $ids;
+    }
+
+    private static function short(mixed $value): string
+    {
+        $text = is_string($value) ? (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+            : (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR);
+        $text = (string) preg_replace_callback('/(k{12,}|Ω{12,}|語{12,}|a{12,})/u', fn ($mm) => mb_substr($mm[0], 0, 1).'×'.mb_strlen($mm[0]), $text);
+
+        return mb_strlen($text) > 300 ? mb_substr($text, 0, 300).'…('.mb_strlen($text).')' : $text;
+    }
+
+    // ================================================================ shrinking and the report
+
+    /**
+     * @param  list<array<string, mixed>>  $commands
+     * @param  array{failure: array{step: int, signature: string, message: string}, lines: list<string>, logged: list<string>}  $result
+     */
+    private function report(int $seed, int $caseSeed, int $index, array $commands, array $result): string
+    {
+        [$small, $smallResult, $attempts] = $this->shrink($commands, $result);
+        $out = "CRUD property failed for {$this->spec->module} on ".($this->mysql ? 'MySQL' : 'SQLite')
+            ." (sequence {$index}, case seed {$caseSeed}; reproduce the run with PBT_SEED={$seed})\n"
+            .'Shrunk from '.count($commands).' to '.count($small)." steps ({$attempts} replays):\n";
+        foreach ($smallResult['lines'] as $n => $line) {
+            $out .= sprintf("  %2d. %s\n", $n + 1, $line);
+        }
+        $out .= 'Failure ('.$smallResult['failure']['signature'].'): '.$smallResult['failure']['message']."\n";
+        if ($smallResult['logged'] !== []) {
+            $out .= "Logged:\n  ".implode("\n  ", array_slice($smallResult['logged'], 0, 6))."\n";
+        }
+        $out .= "Shrunk commands: ".json_encode($small, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n";
+
+        return $out;
+    }
+
+    /**
+     * Bounded shrinking: the steps up to the failing one, then chunks of steps removed (halves down
+     * to single steps), then body keys removed, keeping each change after which the same check
+     * still fails. At most PBT_SHRINK_SECONDS (60) seconds and 400 replays.
+     *
+     * @param  list<array<string, mixed>>  $commands
+     * @return array{0: list<array<string, mixed>>, 1: array<string, mixed>, 2: int}
+     */
+    private function shrink(array $commands, array $result): array
+    {
+        $signature = $result['failure']['signature'];
+        $best = array_slice($commands, 0, $result['failure']['step'] + 1);
+        $bestResult = $this->runCase($best, false);
+        if ($bestResult['failure'] === null || $bestResult['failure']['signature'] !== $signature) {
+            return [$commands, $result, 1];
+        }
+        $deadline = microtime(true) + (float) ((int) (getenv('PBT_SHRINK_SECONDS') ?: 60));
+        $attempts = 1;
+        $budget = fn () => $attempts < 400 && microtime(true) < $deadline;
+        $try = function (array $candidate) use (&$attempts, $signature): ?array {
+            $attempts++;
+            $r = $this->runCase(array_values($candidate), false);
+
+            return $r['failure'] !== null && $r['failure']['signature'] === $signature ? $r : null;
+        };
+
+        $chunk = max(1, intdiv(count($best), 2));
+        while ($chunk >= 1 && $budget()) {
+            $removed = false;
+            for ($start = 0; $start < count($best) && $budget(); $start += $chunk) {
+                $candidate = array_merge(array_slice($best, 0, $start), array_slice($best, $start + $chunk));
+                if ($candidate === []) {
+                    continue;
+                }
+                $r = $try($candidate);
+                if ($r !== null) {
+                    $best = array_slice(array_values($candidate), 0, $r['failure']['step'] + 1);
+                    $bestResult = $r;
+                    $removed = true;
+                    break;
+                }
+            }
+            if (! $removed) {
+                $chunk = $chunk === 1 ? 0 : max(1, intdiv($chunk, 2));
+            }
+        }
+        // body keys and injected keys, one at a time
+        foreach (array_keys($best) as $k) {
+            foreach (array_keys($best[$k]['body'] ?? []) as $key) {
+                if (! $budget()) {
+                    break 2;
+                }
+                $candidate = $best;
+                unset($candidate[$k]['body'][$key], $candidate[$k]['outcomes'][$key]);
+                if (($r = $try($candidate)) !== null) {
+                    $best = $candidate;
+                    $bestResult = $r;
+                }
+            }
+            foreach (array_keys($best[$k]['inject'] ?? []) as $j) {
+                if (! $budget()) {
+                    break 2;
+                }
+                $candidate = $best;
+                unset($candidate[$k]['inject'][$j]);
+                $candidate[$k]['inject'] = array_values($candidate[$k]['inject']);
+                if (($r = $try($candidate)) !== null) {
+                    $best = $candidate;
+                    $bestResult = $r;
+                }
+            }
+        }
+
+        return [array_values($best), $bestResult, $attempts];
+    }
+}

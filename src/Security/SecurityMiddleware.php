@@ -400,8 +400,7 @@ class SecurityMiddleware
 
         // CIDR notation (e.g., 192.168.1.0/24 or 2001:db8::/32)
         if (strpos($range, '/') !== false) {
-            [$subnet, $mask] = explode('/', $range);
-            $mask = (int) $mask;
+            [$subnet, $maskText] = explode('/', $range, 2);
 
             // Determine IP version
             $isIpv6 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
@@ -409,6 +408,22 @@ class SecurityMiddleware
 
             // IP and subnet must be same version
             if ($isIpv6 !== $isSubnetIpv6) {
+                return false;
+            }
+
+            // The mask is a whole number of bits within the family's width (0-32, 0-128). Any other
+            // entry ('10.0.0.0/', '/abc', '/-8', '/33', '/8/16', '2001:db8::/129') is no range and
+            // matches nothing, as one whose subnet is no address does. The mask was read with
+            // (int): '' and 'abc' became /0 and a negative mask shifted past every bit, so one typo
+            // in an allow list admitted every client of its family (a deny list refused them all);
+            // an IPv4 mask over 32 threw ArithmeticError, so every request answered 500, and an
+            // IPv6 one over 128 read past the end of the address (2026-11-30,
+            // SecurityMiddlewareMalformedRangeTest).
+            if (! ctype_digit($maskText)) {
+                return false;
+            }
+            $mask = (int) $maskText;
+            if ($mask > ($isIpv6 ? 128 : 32)) {
                 return false;
             }
 
@@ -619,6 +634,11 @@ class SecurityMiddleware
             $config->set('HTML.Allowed', $this->buildHtmlPurifierAllowedString($tags));
             $config->set('HTML.Nofollow', true);
             $config->set('URI.AllowedSchemes', ['http' => true, 'https' => true, 'mailto' => true]);
+            // Only the schemes listed: HTMLPurifier keeps its schemes in one registry per process and
+            // by default allows any scheme already loaded there, so after one enhanced (data:) field
+            // every other purifier of the process allowed data: links too (2026-11-30,
+            // SecurityMiddlewareRichTextTest)
+            $config->set('URI.OverrideAllowedSchemes', false);
             $config->set('Attr.AllowedFrameTargets', ['_blank']);
             $config->set('Cache.SerializerPath', storage_path('framework/cache/htmlpurifier'));
             if ($this->isEnhancedRoute) {

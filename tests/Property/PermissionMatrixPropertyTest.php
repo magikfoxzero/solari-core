@@ -59,6 +59,7 @@ class PermissionMatrixPropertyTest extends PropertyTestCase
         '#^\w+ api/bottles/admin/#' => ['admin', 'BottlesBaseController::isAdmin: bottles.manage alone is not enough, the partition\'s admin is'],
         '#^POST api/bottles/challenges/\{challengeId\}/claim$#' => ['admin', 'record level: the seeded challenge is not one the member takes part in (PenPalChallenge::canAccess); its admin may'],
         '#^POST api/bottles/motd/\{id\}/warm$#' => ['system', 'record level: the seeded bottle is not the Message of the Day (checkDataAccess "warm")'],
+        '#^POST api/bottles/\{id\}/(keep|return|warm)$#' => ['system', 'record level: keep/return/respond/warm are the finder\'s alone (MessageInABottlePlugin::FINDER_ACTIONS, tla/authz Bottles.tla, 2026-11-30); the seeded bottle was found by none of the sweep\'s users'],
         '#^\w+ api/admin/partitions#' => ['system', 'PartitionController::admin*: instance administration, system users only'],
         '#^POST api/admin/system/test-push$#' => ['admin', 'SystemController::testPush: a system user or the partition\'s admin'],
         '#^POST api/admin/system/#' => ['system', 'SystemController: instance maintenance, system users only'],
