@@ -37,6 +37,13 @@ use Illuminate\Support\Facades\Validator;
 abstract class MetaAppBase extends PluginBase
 {
     /**
+     * The actions checkDataAccess() asks the team hook (isUserInMetaAppTeam) about: a team reads
+     * and updates, never deletes (2026-12-01; tla/authz MCWhatIfMetaTeam keeps every property with
+     * the largest team, MCDefectMetaTeamDelete is the hook asked for delete too).
+     */
+    public const TEAM_ACTIONS = ['read', 'update'];
+
+    /**
      * Mini-app dependencies for this meta-app
      *
      * @var list<string>
@@ -489,8 +496,10 @@ abstract class MetaAppBase extends PluginBase
             }
         }
 
-        // Check if user is part of the meta-app team
-        if ($this->isUserInMetaAppTeam($entity, $user)) {
+        // A meta-app team (an override of isUserInMetaAppTeam) may read and update, never delete:
+        // it was asked for every action, so a team member could delete the owner's record
+        // (latent: no meta-app overrides the hook; tla/authz MCDefectMetaTeamDelete, AUTHZ 2026-11-30)
+        if (in_array($action, self::TEAM_ACTIONS, true) && $this->isUserInMetaAppTeam($entity, $user)) {
             return true;
         }
 
@@ -532,7 +541,9 @@ abstract class MetaAppBase extends PluginBase
     }
 
     /**
-     * Check if user is part of the meta-app team
+     * Check if user is part of the meta-app team: asked by checkDataAccess() for TEAM_ACTIONS
+     * only (read and update; never delete, and never privacy or sharing, which are the owner's
+     * and the admins').
      */
     protected function isUserInMetaAppTeam(BaseEntity $entity, IdentityUserContract $user): bool
     {
@@ -815,7 +826,8 @@ abstract class MetaAppBase extends PluginBase
 
         // List of all mini-app models that support source tracking (use HasSourcePlugin; not
         // Invoice, whose table has no source columns: on MySQL its query here failed, and was
-        // logged, on every container delete)
+        // logged, on every container delete; not BlockNote, whose blocks are never deleted:
+        // removeSourceLinkedBlockNotes() below)
         $sourceTrackingModels = [
             \NewSolari\Notes\Models\Note::class,
             \NewSolari\Tasks\Models\Task::class,
@@ -830,7 +842,6 @@ abstract class MetaAppBase extends PluginBase
             \NewSolari\InventoryObjects\Models\InventoryObject::class,
             \NewSolari\Budgets\Models\Budget::class,
             \NewSolari\ReferenceMaterials\Models\ReferenceMaterial::class,
-            \NewSolari\BlockNotes\Models\BlockNote::class,
             \NewSolari\Folders\Models\Folder::class,
         ];
 
@@ -869,7 +880,64 @@ abstract class MetaAppBase extends PluginBase
             }
         }
 
-        return $deletedCount;
+        return $deletedCount + $this->removeSourceLinkedBlockNotes($containerRecordId, $user);
+    }
+
+    /**
+     * The blocknotes made from a deleted container are removed, the way the API removes a note:
+     * BlockNotePlugin::removeBlockNote() appends a removal block naming the note's current
+     * version, readers hide the note from then on, and the chain stays valid (the removal is a
+     * block of it). A block is never deleted (owner's answer 6, 2026-12-01): BlockNote::canDelete()
+     * refuses, so the delete this cascade made for every other model failed for blocknotes, was
+     * logged ("Failed to cascade delete from model") on every container deletion, and left the
+     * container's notes on show.
+     *
+     * Each with the deleter's record access (removeBlockNote() asks checkDataAccess(.., 'delete'),
+     * as the removal route does; no module permission is asked, as for no model here): a note they
+     * may not remove (another user's, unless they administer its partition) stays, and is logged.
+     * Every version keeps its source link, so the current one is removed; a removed note has none
+     * (its last version is no longer current); a genesis block is refused (403) and logged. Only
+     * where the blocknotes package is installed (the meta-apps' module services do not load it).
+     */
+    protected function removeSourceLinkedBlockNotes(string $containerRecordId, IdentityUserContract $user): int
+    {
+        if (! class_exists(\NewSolari\BlockNotes\BlockNotePlugin::class)) {
+            return 0;
+        }
+
+        $plugin = new \NewSolari\BlockNotes\BlockNotePlugin;
+        $removed = 0;
+        $notes = \NewSolari\BlockNotes\Models\BlockNote::query()
+            ->where('source_plugin', $this->getId())
+            ->where('source_record_id', $containerRecordId)
+            ->where('kind', \NewSolari\BlockNotes\Models\BlockNote::KIND_NOTE)
+            ->where('is_current', true)
+            ->get();
+
+        foreach ($notes as $note) {
+            try {
+                $plugin->removeBlockNote($note, $user);
+                $removed++;
+            } catch (\Exception $e) {
+                Log::warning('Failed to remove a source-linked blocknote', [
+                    'source_plugin' => $this->getId(),
+                    'source_record_id' => $containerRecordId,
+                    'block_id' => $note->record_id,
+                    'user_id' => $user->getRecordId(),
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        if ($removed > 0) {
+            Log::info('Cascade removed source-linked blocknotes', [
+                'source_plugin' => $this->getId(),
+                'source_record_id' => $containerRecordId,
+                'count' => $removed,
+            ]);
+        }
+
+        return $removed;
     }
 
     /**

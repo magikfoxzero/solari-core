@@ -39,15 +39,11 @@ final class CrudSpec
     /** Search text beyond the searchable fields: fn (array $values): list<string>. */
     public ?\Closure $extraHaystacks = null;
 
-    /**
-     * A search term longer than ApiConstants::SEARCH_TERM_MAX_LENGTH is refused (400), as
-     * MiniAppControllerTrait::searchWithPlugin() does. false: the module's own search controller
-     * does not (BaseController::searchTermFrom() has no limit): pinned, and reported.
-     */
-    public bool $searchTermLimit = true;
-
-    /** A blank search term lists every record the caller may read (budgets), instead of a 400. */
-    public bool $blankSearchListsAll = false;
+    // (Two acceptances were here until 2026-12-01: `searchTermLimit = false`, a module's own search
+    // that took a term of any length (entities, inventory-objects, people: core's
+    // BaseController::searchTermFrom() had no limit), and `blankSearchListsAll`, budgets' blank
+    // search that listed everything. Every search route now reads its term with core's
+    // requiredSearchTermFrom(): blank 400, longer than SEARCH_TERM_MAX_LENGTH characters 422.)
 
     /** The search response's list key, when not the list's (null: $listKey). */
     public ?string $searchKey = null;

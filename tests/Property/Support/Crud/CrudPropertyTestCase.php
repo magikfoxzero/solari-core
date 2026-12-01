@@ -360,7 +360,8 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             case 'search':
                 $cmd['term'] = $r->weighted(['fragment' => 46, 'word' => 30, 'wild' => 12, 'blank' => 6, 'long' => 6]) === 'fragment'
                     ? ['fragment', $r->int(0, 999), $r->int(0, 99), $r->int(0, 999), $r->int(1, 6)]
-                    : $r->pick([['word', $r->pick(CrudField::WORDS)], ['word', $r->pick(CrudField::PLAIN_WORDS)],
+                    // '0' is a term (empty() took it for none: FINALIZE, 2026-12-01)
+                    : $r->pick([['word', $r->pick(CrudField::WORDS)], ['word', $r->pick(CrudField::PLAIN_WORDS)], ['word', '0'],
                         ['wild', $r->pick(['%', '_', '\\', 'y%', 'r_s', '%a', '\\s'])], ['blank', $r->pick(['', '   '])], ['long', self::SEARCH_MAX + $r->int(0, 1)]]);
                 break;
             case 'export':
@@ -731,9 +732,11 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $term = $this->resolveTerm($cmd['term'], $m);
         [$status, $json, $text] = $this->send($actor, $header, 'GET', $this->spec->basePath.'/search?'.http_build_query(['q' => $term, 'per_page' => 100]));
         $line = "{$who} GET /{$this->spec->basePath}/search?q=".self::short($term)." -> {$status}";
+        // core's rule for every search route (BaseController::requiredSearchTermFrom()): a blank term
+        // is a 400, a term longer than SEARCH_TERM_MAX_LENGTH characters a 422 ("0" is a term)
         $trimmed = trim($term, " \t\n\r\0\x0B\f");
-        if (($trimmed === '' && ! $this->spec->blankSearchListsAll) || ($this->spec->searchTermLimit && strlen($trimmed) > self::SEARCH_MAX)) {
-            $this->expectStatus('search', $status, [400], $line, $text, [$trimmed === '' ? 'blank term' : 'term too long']);
+        if ($trimmed === '' || mb_strlen($trimmed) > self::SEARCH_MAX) {
+            $this->expectStatus('search', $status, [$trimmed === '' ? 400 : 422], $line, $text, [$trimmed === '' ? 'blank term' : 'term too long']);
 
             return [$line, ["search {$status}"]];
         }

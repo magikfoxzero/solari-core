@@ -84,9 +84,20 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
         return $out;
     }
 
-    /** The routes of 2026-11-30 that must be in the sweep (a floor: the list itself is generated) */
+    /**
+     * Routes that name a user but change no account but the caller's own, for every actor - the
+     * system user included: no facet may change an ordinary account through them (checked below),
+     * where every other route must change one for some actor.
+     */
+    private const ONLY_OWN_ACCOUNT = [
+        // since 2026-12-01 (owner's answer 2) no admin sets another user's password: any other id
+        // is a 403; admins send a reset link instead (POST api/users/{id}/password-reset-link)
+        'POST api/users/{id}/password' => 'one\'s own password change only',
+    ];
+
+    /** The routes that must be in the sweep (a floor: the list itself is generated) */
     private const KNOWN = [
-        'PUT api/users/{id}', 'DELETE api/users/{id}', 'POST api/users/{id}/password',
+        'PUT api/users/{id}', 'DELETE api/users/{id}', 'POST api/users/{id}/password', 'POST api/users/{id}/password-reset-link',
         'POST api/partitions/{id}/users/{userId}', 'DELETE api/partitions/{id}/users/{userId}',
         'POST api/groups/{id}/users/{userId}', 'DELETE api/groups/{id}/users/{userId}',
         'POST api/users/{userId}/permissions/{permissionId}', 'DELETE api/users/{userId}/permissions/{permissionId}',
@@ -209,7 +220,9 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
                 ['name', [], ['first_name' => 'pbt-renamed'], null],
                 ['system flag', [], ['is_system_user' => false], null],
             ],
+            // (an admin's set-password, refused for every other account since 2026-12-01)
             'POST api/users/{id}/password' => [['password', [], ['admin_password' => self::PASSWORD, 'new_password' => 'Pbt-Iam-N3w-Passw0rd!'], null]],
+            'POST api/users/{id}/password-reset-link' => [['reset link', [], null, null]],
             'POST api/partitions/{id}/users/{userId}' => [['attach to A', ['id' => $a], null, null], ['attach to B', ['id' => $b], null, null]],
             'DELETE api/partitions/{id}/users/{userId}' => [
                 ['detach from A', ['id' => $a], null, null], ['detach from B', ['id' => $b], null, null],
@@ -352,9 +365,14 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
                 }
             }
         }
-        $unreached = array_keys(array_filter($live, fn (int $n, string $key) => $n === 0 && ! isset($systemOnly[$key]), ARRAY_FILTER_USE_BOTH));
+        $unreached = array_keys(array_filter($live, fn (int $n, string $key) => $n === 0 && ! isset($systemOnly[$key]) && ! isset(self::ONLY_OWN_ACCOUNT[$key]), ARRAY_FILTER_USE_BOTH));
         $this->assertSame([], $unreached, 'routes on which no facet changes an ordinary account, for any actor or the system user (the sweep cannot tell a guard from a malformed request there; add a facet): '
             .json_encode(['non-system' => $live, 'system user only' => $systemOnly]));
+        // ... and the routes for one's own account change no other account, for anyone
+        foreach (self::ONLY_OWN_ACCOUNT as $key => $reason) {
+            $this->assertSame(0, $live[$key] ?? 0, "{$key} ({$reason}) changed another account");
+            $this->assertArrayNotHasKey($key, $systemOnly, "{$key} ({$reason}) changed another account for the system user");
+        }
         fwrite(STDOUT, "\nsystem-account sweep: ".json_encode(['routes' => count($routes), 'requests' => $requests,
             'shadow changed by a non-system actor' => $live, 'by the system user only' => $systemOnly])."\n");
         $this->assertGreaterThanOrEqual(count(self::KNOWN), count($routes));

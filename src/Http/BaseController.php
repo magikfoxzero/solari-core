@@ -229,9 +229,14 @@ class BaseController extends Controller
     }
 
     /**
-     * The search term from the request ('' when absent), or a 422 response when it is not a
-     * string: ?q[]=x or ?q[a]=b reached strlen() / applySearchFilter(string $searchTerm) as an
-     * array, a TypeError, so every mini-app search answered 500.
+     * The search term from the request, trimmed ('' when absent, null or blank), or a 422 response:
+     *  - when it is not a string: ?q[]=x or ?q[a]=b reached strlen() / applySearchFilter(string
+     *    $searchTerm) as an array, a TypeError, so every mini-app search answered 500;
+     *  - when it is longer than ApiConstants::SEARCH_TERM_MAX_LENGTH characters (CRUD's R1: the
+     *    custom search routes that read their term here had no limit; one limit, one status).
+     *
+     * A route whose search needs a term asks requiredSearchTermFrom(). A caller that tests the term
+     * itself compares it with '' (never empty(): "0" is a term).
      */
     protected function searchTermFrom(Request $request, string $key = 'q'): string|JsonResponse
     {
@@ -242,8 +247,29 @@ class BaseController extends Controller
         if (! is_string($value)) {
             return $this->errorResponse('Search term must be a string', 422);
         }
+        // blank: only whitespace (the characters trim() takes, and a form feed)
+        $term = trim($value, " \t\n\r\0\x0B\f");
+        if (mb_strlen($term) > ApiConstants::SEARCH_TERM_MAX_LENGTH) {
+            return $this->errorResponse('Search term too long (max '.ApiConstants::SEARCH_TERM_MAX_LENGTH.' characters)', 422);
+        }
 
-        return $value;
+        return $term;
+    }
+
+    /**
+     * A search route's term, as searchTermFrom() reads it; a blank one (absent, null or empty after
+     * trimming) is a 400 "Search term is required" (owner, 2026-12-01: every module, budgets
+     * included). "0" is a term: the copies of this check tested empty($term), which is true for
+     * "0", so GET .../search?q=0 answered 400 (FINALIZE, 2026-12-01).
+     */
+    protected function requiredSearchTermFrom(Request $request, string $key = 'q'): string|JsonResponse
+    {
+        $term = $this->searchTermFrom($request, $key);
+        if ($term === '') {
+            return $this->errorResponse('Search term is required', 400);
+        }
+
+        return $term;
     }
 
     protected function logRequest(

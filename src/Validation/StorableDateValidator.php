@@ -46,6 +46,37 @@ class StorableDateValidator extends Validator
         return parent::validateDate($attribute, $value) && self::yearIsStorable($value);
     }
 
+    /**
+     * after:, before:, after_or_equal:, before_or_equal: and date_equals: with another field whose
+     * value is not a date's type (an array or an object, ?start_date[]=x or {"start_date": {}}):
+     * the comparison fails, so the rule answers 422. Laravel handed that value to Carbon::parse()
+     * (DateTime::createFromFormat() under date_format), a TypeError: every such rule answered 500
+     * (CRUD's R2, 2026-11-30: budgets, bottles, events, event-planning, investigations, invoices,
+     * login-banners, tasks' recurrence_end_date). One fix here, for every app's validators.
+     *
+     * Only when the parameter names a field: a literal date ('today', '2026-01-01') is compared
+     * as before. A field that is absent or null is left to Laravel, as before.
+     *
+     * @param  string  $attribute
+     * @param  mixed  $value
+     * @param  array<int, int|string>  $parameters
+     * @param  string  $operator
+     * @return bool
+     */
+    protected function compareDates($attribute, $value, $parameters, $operator)
+    {
+        $other = $parameters[0] ?? null;
+        if (is_string($other) && $this->getDateTimestamp($other) === null) {
+            $otherValue = $this->getValue($other);
+            if ($otherValue !== null && ! is_string($otherValue) && ! is_int($otherValue) && ! is_float($otherValue)
+                && ! $otherValue instanceof DateTimeInterface) {
+                return false;
+            }
+        }
+
+        return parent::compareDates($attribute, $value, $parameters, $operator);
+    }
+
     /** Whether $value (already a valid date) names a year MySQL's DATE/DATETIME can store. */
     public static function yearIsStorable(mixed $value): bool
     {

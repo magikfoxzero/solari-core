@@ -56,8 +56,9 @@ class SecurityMiddleware
     protected array $allowedTags;
 
     /**
-     * Maximum allowed request body size
-     * Loaded from config/security.php or SECURITY_MAX_REQUEST_SIZE env var
+     * Maximum allowed request body size, in bytes: a request whose Content-Length is larger is
+     * refused (413). 0 refuses every request with a body (owner, 2026-12-01: kept fail-closed; there
+     * is no "unlimited" value). Loaded from config/security.php or SECURITY_MAX_REQUEST_SIZE env var
      */
     protected int $maxRequestSize;
 
@@ -127,7 +128,7 @@ class SecurityMiddleware
         $this->allowedTags = self::stringList('security.allowed_tags', Config::array('security.allowed_tags', ['p', 'br', 'strong', 'em', 'u', 'ul', 'ol', 'li', 'a']));
         // Every app's config/security.php casts env('SECURITY_MAX_REQUEST_SIZE') (filter_var:
         // false when it is not a whole number, 2026-11-30); the digits as text are read too, for a
-        // config that does not cast it. (int) of anything else was 0, which read as "no limit".
+        // config that does not cast it. (int) of anything else was 0, which refuses every body.
         $maxRequestSize = config('security.max_request_size', 2147483648);
         $this->maxRequestSize = match (true) {
             is_int($maxRequestSize) => $maxRequestSize,

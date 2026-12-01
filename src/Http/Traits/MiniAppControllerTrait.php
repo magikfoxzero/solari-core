@@ -517,25 +517,18 @@ trait MiniAppControllerTrait
         try {
             $user = $this->getAuthenticatedUser($request);
 
-            // ?q[]=x reached strlen() below as an array: a TypeError, so a 500 in every mini-app search
-            $searchTerm = $request->get('q', '');
-            if ($searchTerm !== null && ! is_string($searchTerm)) {
-                return $this->errorResponse('Search term must be a string', 422);
+            // BaseController::requiredSearchTermFrom(): not a string (?q[]=x, a TypeError 500 once)
+            // or longer than SEARCH_TERM_MAX_LENGTH characters 422, blank 400; "0" is a term (this
+            // tested empty($searchTerm), so ?q=0 answered 400 "Search term is required")
+            $searchTerm = $this->requiredSearchTermFrom($request);
+            if ($searchTerm instanceof JsonResponse) {
+                return $searchTerm;
             }
 
             $user->load(['permissions', 'groups.permissions']);
 
             // The client's filters, without the control keys and the server's own
             $filters = $this->pluginListFilters($request, ['q', 'per_page', 'page']);
-
-            if (empty($searchTerm)) {
-                return $this->errorResponse('Search term is required', 400);
-            }
-
-            // Validate search term max length to prevent resource exhaustion
-            if (strlen($searchTerm) > ApiConstants::SEARCH_TERM_MAX_LENGTH) {
-                return $this->errorResponse('Search term too long (max '.ApiConstants::SEARCH_TERM_MAX_LENGTH.' characters)', 400);
-            }
 
             // LIKE escaping is done by each plugin's applySearchFilter() (all of them escape);
             // escaping here too turned "_" into "\\_", so terms with _ or % never matched.
