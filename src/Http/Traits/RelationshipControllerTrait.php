@@ -639,7 +639,7 @@ trait RelationshipControllerTrait
 
             return response()->json([
                 'value' => false,
-                'result' => 'Validation failed: '.(is_string($first) ? $first : $e->getMessage()),
+                'result' => 'Validation failed'.(is_string($first) ? ': '.$first : ''),
                 'code' => 422,
             ], 422);
         } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException $e) {

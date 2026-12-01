@@ -91,133 +91,69 @@ class BaseController extends Controller
     }
 
     /**
-     * Create an error response.
+     * An error response with a message our code wrote.
      *
-     * @param  string  $message  Error message
+     * The message is a user-facing message: it is shown exactly as given, in every mode (owner's
+     * decision, 2026-12-01). It must be text this code wrote, or built only from values this code
+     * validated (an allowed format, a limit). Never exception text (anything from a Throwable) or
+     * anything an upstream system said (an AI provider, Stripe, RevenueCat, YouTube, the
+     * filesystem, SQL), in $message or in $additional: a failure caused by an exception answers
+     * with exceptionResponse(), which logs it and shows a fixed message. An HTTP exception
+     * (abort(), a plugin's AccessDeniedHttpException) is rethrown, not echoed: the exception
+     * handler (ApiExceptionRenderer) renders it. Semgrep rule newsolari-error-response-exception-text
+     * (verification/static/semgrep/rules) enforces this.
+     *
+     * Until 2026-12-01 a "sanitizer" replaced every message that did not start with one of 12
+     * prefixes by a generic one when APP_DEBUG was off: ~900 of our own messages ("Admin access
+     * required", "Partition not found", ...) never reached a user in production, while exception
+     * text behind an allowed prefix ("Failed to ...: <upstream error>") did.
+     *
+     * @param  string  $message  The user-facing message
      * @param  int  $code  HTTP status code
-     * @param  array<string, mixed>  $additional  Additional data to merge into response
+     * @param  array<string, mixed>  $additional  Additional data to merge into response (no exception text)
      */
     protected function errorResponse(
         string $message,
         int $code = 400,
         array $additional = []
     ): JsonResponse {
-        // Sanitize error messages in production to avoid leaking sensitive information
-        $sanitizedMessage = $this->sanitizeErrorMessage($message, $code);
-
-        return $this->apiResponse(false, $sanitizedMessage, $code, $additional);
+        return $this->apiResponse(false, $message, $code, $additional);
     }
 
     /**
-     * Sanitize error messages for production.
+     * An error response for a failure an exception caused.
      *
-     * In production (APP_DEBUG=false), this strips detailed exception messages
-     * and returns generic error messages to avoid leaking sensitive information.
+     * The exception is logged (level error for a 5xx, warning otherwise) with its class, message,
+     * location and $context; the client gets the fixed $message, a message this code wrote, as
+     * errorResponse() would answer it. Only when app.debug is true (a developer's machine) is the
+     * exception's message appended ("<message>: <exception message>"): exception text never
+     * reaches a client in production.
      *
-     * @param  string  $message  The original error message
+     * @param  \Throwable  $e  The exception that caused the failure
+     * @param  string  $message  The user-facing message (fixed text, never built from $e)
      * @param  int  $code  HTTP status code
-     * @return string Sanitized error message
+     * @param  array<string, mixed>  $context  Log context (ids, never secrets)
+     * @param  array<string, mixed>  $additional  Additional response data (no exception text)
      */
-    protected function sanitizeErrorMessage(string $message, int $code = 500): string
-    {
-        // Always show messages in debug mode
-        if (config('app.debug')) {
-            return $message;
+    protected function exceptionResponse(
+        \Throwable $e,
+        string $message,
+        int $code = 500,
+        array $context = [],
+        array $additional = []
+    ): JsonResponse {
+        Log::log($code >= 500 ? 'error' : 'warning', $message, array_merge($context, [
+            'exception' => $e::class,
+            'error' => $e->getMessage(),
+            'at' => $e->getFile().':'.$e->getLine(),
+        ]));
+
+        $shown = $message;
+        if (config('app.debug') === true && $e->getMessage() !== '') {
+            $shown = $message.': '.$e->getMessage();
         }
 
-        // Define safe prefixes - messages that start with these are user-friendly
-        $safePatterns = [
-            'Failed to',
-            'Validation failed',
-            'Permission denied',
-            'Unauthorized',
-            'Not found',
-            'Invalid',
-            'Cannot',
-            'Already exists',
-            'Access denied',
-            'Authentication required',
-            'Token expired',
-            'Rate limit exceeded',
-        ];
-
-        // Check if message starts with a safe prefix (before any exception detail)
-        foreach ($safePatterns as $pattern) {
-            if (str_starts_with($message, $pattern)) {
-                // Strip the exception detail after ": " to keep just the action that failed
-                $colonPos = strpos($message, ': ');
-                if ($colonPos !== false) {
-                    // Check if what follows looks like an exception message
-                    $afterColon = substr($message, $colonPos + 2);
-                    // If the part after colon contains sensitive patterns, strip it
-                    if ($this->containsSensitiveInfo($afterColon)) {
-                        return substr($message, 0, $colonPos);
-                    }
-                }
-
-                return $message;
-            }
-        }
-
-        // For other messages, return generic error based on HTTP status code
-        return match (true) {
-            $code === 400 => 'Bad request',
-            $code === 401 => 'Authentication required',
-            $code === 403 => 'Access denied',
-            $code === 404 => 'Resource not found',
-            $code === 422 => 'Validation failed',
-            $code === 429 => 'Too many requests',
-            $code >= 500 => 'An internal error occurred',
-            default => 'Request failed',
-        };
-    }
-
-    /**
-     * Check if a string contains patterns that suggest sensitive technical details.
-     */
-    private function containsSensitiveInfo(string $message): bool
-    {
-        $sensitivePatterns = [
-            'SQLSTATE',
-            'SQL',
-            'mysql',
-            'pgsql',
-            'sqlite',
-            'Connection refused',
-            'connection',
-            'password',
-            'credential',
-            'secret',
-            'token',
-            'api_key',
-            'stack trace',
-            'Exception',
-            '/var/',
-            '/home/',
-            '/opt/',
-            'vendor/',
-            '.php',
-            'Class ',
-            'Method ',
-            'Call to',
-            'Undefined',
-            'Column',
-            'Table',
-            'Duplicate entry',
-            'Foreign key',
-            'Integrity constraint',
-            'deadlock',
-            'timeout',
-        ];
-
-        $lowerMessage = strtolower($message);
-        foreach ($sensitivePatterns as $pattern) {
-            if (str_contains($lowerMessage, strtolower($pattern))) {
-                return true;
-            }
-        }
-
-        return false;
+        return $this->apiResponse(false, $shown, $code, $additional);
     }
 
     protected function handleValidationException(ValidationException $exception): JsonResponse
@@ -227,9 +163,10 @@ class BaseController extends Controller
             'exception_errors' => $exception->errors(),
         ]);
 
-        // Get the first validation error message for a user-friendly response
+        // Get the first validation error message for a user-friendly response: a validation
+        // message is one our rules wrote. The fallback is fixed text, not the exception's message.
         $errors = $exception->errors();
-        $firstErrorMessage = $exception->getMessage();
+        $firstErrorMessage = 'Validation failed';
 
         // errors(): field => list of messages (the validator's MessageBag; typed `array` only)
         foreach ($errors as $messages) {

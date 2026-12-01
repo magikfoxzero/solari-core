@@ -218,8 +218,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -333,8 +334,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -373,8 +375,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -435,8 +438,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -478,8 +482,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -563,8 +568,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -630,8 +636,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -682,8 +689,9 @@ trait MiniAppControllerTrait
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
         } catch (HttpExceptionInterface $e) {
-            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser()
-            return $this->errorResponse($e->getMessage(), $e->getStatusCode());
+            // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
+            // the handler renders it (ApiExceptionRenderer: its status, headers and message)
+            throw $e;
         } catch (HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {

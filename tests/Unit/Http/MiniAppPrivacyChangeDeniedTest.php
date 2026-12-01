@@ -2,6 +2,7 @@
 
 namespace NewSolari\Core\Tests\Unit\Http;
 
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\JsonResponse;
@@ -14,6 +15,7 @@ use NewSolari\Core\Http\Traits\MiniAppControllerTrait;
 use NewSolari\Core\Plugin\MiniAppBase;
 use NewSolari\Identity\Models\IdentityPartition;
 use NewSolari\Identity\Models\IdentityUser;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Tests\TestCase;
 
 /**
@@ -67,6 +69,7 @@ class MiniAppPrivacyChangeDeniedTest extends TestCase
 
         $this->assertSame(403, $response->getStatusCode());
         $this->assertFalse($response->getData(true)['value']);
+        $this->assertSame('Permission denied: only the owner or an administrator can change privacy settings', $response->getData(true)['result']);
         $this->assertFalse((bool) $item->fresh()?->is_public, 'the record stays private');
     }
 
@@ -141,7 +144,16 @@ class MiniAppPrivacyChangeDeniedTest extends TestCase
             $request->attributes->set('authenticated_user', $user);
         }
 
-        return $controller->update($request, $id);
+        try {
+            return $controller->update($request, $id);
+        } catch (HttpExceptionInterface $e) {
+            // the trait rethrows a refusal (ERRMSG, 2026-12-01; it echoed the exception's message
+            // itself): the exception handler renders it, as the client receives it
+            $response = $this->app->make(ExceptionHandler::class)->render($request, $e);
+            $this->assertInstanceOf(JsonResponse::class, $response);
+
+            return $response;
+        }
     }
 
     private function user(string $id): IdentityUser

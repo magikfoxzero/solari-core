@@ -4,7 +4,9 @@ namespace NewSolari\Core\Http;
 
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Routing\Exceptions\BackedEnumCaseNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
@@ -92,10 +94,28 @@ final class ApiExceptionRenderer
                 ];
             }
 
-            return self::body($status, $e->getMessage() !== '' ? $e->getMessage() : self::statusText($status), $extra, $headers);
+            return self::body($status, self::httpMessage($e, $status), $extra, $headers);
         }
 
         return null;
+    }
+
+    /**
+     * An HTTP exception's message is shown in every mode: it is the text an abort() or a refusal
+     * was given, a message our code wrote. Not when the handler made the HTTP exception out of
+     * another one and kept that one's text (Handler::prepareException()): a ModelNotFoundException
+     * says "No query results for model [NewSolari\Notes\Models\Note] <id>" and a
+     * BackedEnumCaseNotFoundException names the enum class - exception text, which answers with
+     * the status text instead.
+     */
+    private static function httpMessage(HttpExceptionInterface $e, int $status): string
+    {
+        $previous = $e->getPrevious();
+        if ($previous instanceof ModelNotFoundException || $previous instanceof BackedEnumCaseNotFoundException) {
+            return self::statusText($status);
+        }
+
+        return $e->getMessage() !== '' ? $e->getMessage() : self::statusText($status);
     }
 
     /**

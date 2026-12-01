@@ -31,6 +31,14 @@ class RouteInventoryCoverageTest extends TestCase
         'GET .well-known/jwks.json' => 'identity service only: the public signing keys',
     ];
 
+    /**
+     * Inventory routes core serves only in debug mode => why. The inventory is read from the running
+     * stack (local: APP_DEBUG=true); this suite runs with release settings (APP_DEBUG=false).
+     */
+    private const DEBUG_ONLY = [
+        'GET _scramble/dev-tools/devtools.js' => 'Scramble\'s dev-tools asset, registered only when scramble.dev_tools.enabled (SCRAMBLE_DEV_TOOLS, else APP_DEBUG); public_routes.txt lists it (RestrictedDocsAccess)',
+    ];
+
     /** @return array<string, list<string>> "METHOD uri" => apps whose inventory lists it */
     private static function inventory(): array
     {
@@ -55,6 +63,12 @@ class RouteInventoryCoverageTest extends TestCase
     #[Test]
     public function every_route_of_every_app_is_swept_in_core_or_accounted_for(): void
     {
+        // The inventory is generated from the running stack and git-ignored: a fresh checkout (the
+        // clean room) has none. Skipped with the reason then, never passed silently; verify-all
+        // refreshes it before the suites and fails a run in which this test is skipped.
+        if ((glob(base_path('../verification/smt/inventory/routes').'/*.json') ?: []) === []) {
+            $this->markTestSkipped('route inventory missing: run verification/smt/inventory/refresh.sh');
+        }
         $inventory = self::inventory();
         $this->assertGreaterThan(30, count(array_unique(array_merge(...array_values($inventory)))), 'the inventory has every app (refresh.sh)');
 
@@ -70,7 +84,7 @@ class RouteInventoryCoverageTest extends TestCase
 
         $unaccounted = [];
         foreach ($inventory as $key => $apps) {
-            if (! isset($core[$key]) && ! isset(self::NOT_IN_CORE[$key])) {
+            if (! isset($core[$key]) && ! isset(self::NOT_IN_CORE[$key]) && ! isset(self::DEBUG_ONLY[$key])) {
                 $unaccounted[] = $key.' ('.implode(', ', $apps).')';
             }
         }
