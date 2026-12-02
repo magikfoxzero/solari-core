@@ -40,7 +40,12 @@ use NewSolari\Identity\Models\UserPasskey;
  *    invitation re-sent;
  *  - an admin's proposal of the address for another account (owner's answer 16), confirmed by
  *    that account's verified address - or, for an account without one, approved by a system user
- *    - and the account read back.
+ *    - and the account read back, then the admin's "send a link" for it.
+ *
+ * Both admin properties run in a random AUTH_MODE (owner, 2026-12-01: "fix the passkeys only"):
+ * in passkeys_only the re-sent invitation is the one the holder registers a passkey with, and an
+ * admin's link is the account recovery link instead of a password reset link - each mode's answers
+ * must not tell a taken address from a free one either.
  *
  * The admin properties are played by a signed-in admin (a system user, or the world's partition
  * admin): an admin is not a holder of the address either, and must learn nothing of it.
@@ -72,6 +77,11 @@ final class AccountExistenceIndistinguishabilityTest extends PropertyTestCase
             'ratelimits.auth.register' => ['max_attempts' => 100000, 'decay_minutes' => 1],
             'ratelimits.passkey.authenticate' => ['max_attempts' => 100000, 'decay_minutes' => 1],
             'ratelimits.email' => ['max_attempts' => 100000, 'decay_minutes' => 1],
+            // the global limit too (RateLimitingMiddleware: per user and path, else route and IP;
+            // clamped at max_attempts_limit): deep mode plays each input in three AUTH_MODEs, and
+            // one world's ~3,000 creations within a minute on one route answered 429
+            'ratelimits.global.max_attempts' => 100000,
+            'ratelimits.global.max_attempts_limit' => 100000,
         ]);
 
         foreach ([self::KNOWN, self::UNKNOWN] as $partitionId) {
@@ -292,6 +302,15 @@ final class AccountExistenceIndistinguishabilityTest extends PropertyTestCase
         return [$status, $blank($body), $headers];
     }
 
+    /** Every AUTH_MODE: each admin property's input is played in each of them. */
+    private const MODES = ['passwords_only', 'hybrid', 'passkeys_only'];
+
+    /** The deployment's AUTH_MODE (passkeys.enabled as config/passkeys.php derives it). */
+    private static function useMode(string $mode): void
+    {
+        config(['passkeys.mode' => $mode, 'passkeys.enabled' => $mode !== 'passwords_only']);
+    }
+
     public function test_admin_creation_tells_nothing_of_the_address(): void
     {
         $admins = $this->admins();
@@ -302,26 +321,33 @@ final class AccountExistenceIndistinguishabilityTest extends PropertyTestCase
             Generators::elements(null, 'Ada'),
             Generators::bool(),
         )->then(function (string $address, string $who, ?string $firstName, bool $resend) use ($admins): void {
-            $username = 'ixnew'.++$this->run;
+            foreach (self::MODES as $mode) {
+                self::useMode($mode);
+                $username = 'ixnew'.++$this->run;
 
-            $play = function (string $partitionId) use ($address, $who, $firstName, $resend, $username, $admins): array {
-                $created = $this->asAdmin($admins, $who, $partitionId, 'POST', '/api/users', array_filter([
-                    'username' => $username, 'email' => $address, 'first_name' => $firstName, 'partition_id' => $partitionId,
-                ], fn ($v) => $v !== null));
-                if ($partitionId === self::UNKNOWN) { // non-vacuous: the free address's creation works
-                    $this->assertSame(201, $created->status(), 'the creation itself works (else the worlds agree on nothing)');
-                }
-                $id = (string) $created->json('result.record_id');
-                $transcript = [$this->seenByAdmin($created, $partitionId, [$id])];
-                if ($resend) {
-                    $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'POST', "/api/users/{$id}/password-reset-link"), $partitionId, [$id]);
-                }
-                $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'GET', "/api/users/{$id}"), $partitionId, [$id]);
+                $play = function (string $partitionId) use ($address, $who, $firstName, $resend, $username, $admins): array {
+                    $created = $this->asAdmin($admins, $who, $partitionId, 'POST', '/api/users', array_filter([
+                        'username' => $username, 'email' => $address, 'first_name' => $firstName, 'partition_id' => $partitionId,
+                    ], fn ($v) => $v !== null));
+                    if ($partitionId === self::UNKNOWN) { // non-vacuous: the free address's creation works
+                        $this->assertSame(201, $created->status(), 'the creation itself works (else the worlds agree on nothing): '.$created->getContent());
+                    }
+                    $id = (string) $created->json('result.record_id');
+                    $transcript = [$this->seenByAdmin($created, $partitionId, [$id])];
+                    if ($resend) {
+                        $resent = $this->asAdmin($admins, $who, $partitionId, 'POST', "/api/users/{$id}/password-reset-link");
+                        if ($partitionId === self::UNKNOWN) { // non-vacuous: the invitation goes out again, in every mode
+                            $this->assertSame(200, $resent->status(), 'the re-send itself works: '.$resent->getContent());
+                        }
+                        $transcript[] = $this->seenByAdmin($resent, $partitionId, [$id]);
+                    }
+                    $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'GET', "/api/users/{$id}"), $partitionId, [$id]);
 
-                return $transcript;
-            };
+                    return $transcript;
+                };
 
-            $this->assertSameTranscripts($play(self::KNOWN), $play(self::UNKNOWN), [$address, $who, $firstName, $resend]);
+                $this->assertSameTranscripts($play(self::KNOWN), $play(self::UNKNOWN), [$address, $who, $firstName, $resend, $mode]);
+            }
         });
     }
 
@@ -334,65 +360,81 @@ final class AccountExistenceIndistinguishabilityTest extends PropertyTestCase
             Generators::elements('system', 'partition'),
             Generators::bool(), // the target has a verified address (it confirms) or none (a system user approves)
         )->then(function (string $address, string $who, bool $verified) use ($admins): void {
-            $run = ++$this->run;
-            $targets = [];
-            foreach ([self::KNOWN, self::UNKNOWN] as $partitionId) {
-                $target = IdentityUser::create(['partition_id' => $partitionId, 'username' => 'ixtgt'.$run,
-                    'email' => $verified ? "target{$run}@example.test" : null, 'password_hash' => self::PASSWORD,
-                    'password_required' => true, 'is_active' => true, 'email_verified_at' => $verified ? now() : null]);
-                $target->partitions()->attach($partitionId);
-                $targets[$partitionId] = (string) $target->record_id;
-            }
-
-            $play = function (string $partitionId) use ($address, $who, $verified, $admins, $targets, $run): array {
-                $id = $targets[$partitionId];
-                $proposed = $this->asAdmin($admins, $who, $partitionId, 'PUT', "/api/users/{$id}", ['email' => $address]);
-                // non-vacuous: in the world where the address is free each step works (the other
-                // world's answers are compared with these below)
-                $free = $partitionId === self::UNKNOWN;
-                if ($free) {
-                    $this->assertSame(200, $proposed->status(), 'the proposal itself works');
+            foreach (self::MODES as $mode) {
+                self::useMode($mode);
+                $run = ++$this->run;
+                $targets = [];
+                foreach ([self::KNOWN, self::UNKNOWN] as $partitionId) {
+                    $target = IdentityUser::create(['partition_id' => $partitionId, 'username' => 'ixtgt'.$run,
+                        'email' => $verified ? "target{$run}@example.test" : null, 'password_hash' => self::PASSWORD,
+                        'password_required' => true, 'is_active' => true, 'email_verified_at' => $verified ? now() : null]);
+                    $target->partitions()->attach($partitionId);
+                    $targets[$partitionId] = (string) $target->record_id;
                 }
-                $transcript = [$this->seenByAdmin($proposed, $partitionId, [$id])];
-                $agreed = null;
-                if ($verified) {
-                    // the account's verified address confirms (the newest confirmation link it got
-                    // in this world: the other world's target is asked only after this one plays)
-                    $mail = Mail::sent(EmailChangeProposedMail::class, fn ($m) => $m->hasTo("target{$run}@example.test"))->last();
+
+                $play = function (string $partitionId) use ($address, $who, $verified, $admins, $targets, $run, $mode): array {
+                    $id = $targets[$partitionId];
+                    $proposed = $this->asAdmin($admins, $who, $partitionId, 'PUT', "/api/users/{$id}", ['email' => $address]);
+                    // non-vacuous: in the world where the address is free each step works (the other
+                    // world's answers are compared with these below)
+                    $free = $partitionId === self::UNKNOWN;
                     if ($free) {
-                        $this->assertNotNull($mail, 'the verified address was asked');
+                        $this->assertSame(200, $proposed->status(), 'the proposal itself works');
                     }
-                    if ($mail === null) {
-                        $transcript[] = 'no confirmation link was mailed'; // differs from the free world's
+                    $transcript = [$this->seenByAdmin($proposed, $partitionId, [$id])];
+                    $agreed = null;
+                    if ($verified) {
+                        // the account's verified address confirms (the newest confirmation link it got
+                        // in this world: the other world's target is asked only after this one plays)
+                        $mail = Mail::sent(EmailChangeProposedMail::class, fn ($m) => $m->hasTo("target{$run}@example.test"))->last();
+                        if ($free) {
+                            $this->assertNotNull($mail, 'the verified address was asked');
+                        }
+                        if ($mail === null) {
+                            $transcript[] = 'no confirmation link was mailed'; // differs from the free world's
+                        } else {
+                            parse_str((string) parse_url($mail->confirmUrl, PHP_URL_QUERY), $query);
+                            $this->flushHeaders();
+                            // an anonymous request: the test app keeps the admin's guard from the request
+                            // before (a fresh request in production has no user; with one, PartitionScope
+                            // would deny the account's lookup)
+                            $this->app['auth']->forgetGuards();
+                            // an address of its own for every run: confirm-change is behind
+                            // EmailRateLimitMiddleware, per address and path, at most 100 a minute
+                            // whatever the config asks; deep mode's ~100 confirmations from one
+                            // address within a minute (on real time: this property sets no clock)
+                            // answered 429 on a fast machine
+                            $this->withServerVariables(['REMOTE_ADDR' => sprintf('10.%d.%d.%d', 10 + intdiv($run, 250), $run % 250, $partitionId === self::KNOWN ? 1 : 2)]);
+                            $agreed = $this->postJson('/api/auth/email/confirm-change', ['token' => (string) $query['token']]);
+                            $transcript[] = $this->seen($agreed, $partitionId);
+                        }
                     } else {
-                        parse_str((string) parse_url($mail->confirmUrl, PHP_URL_QUERY), $query);
-                        $this->flushHeaders();
-                        // an anonymous request: the test app keeps the admin's guard from the request
-                        // before (a fresh request in production has no user; with one, PartitionScope
-                        // would deny the account's lookup)
-                        $this->app['auth']->forgetGuards();
-                        // an address of its own for every run: confirm-change is behind
-                        // EmailRateLimitMiddleware, per address and path, at most 100 a minute
-                        // whatever the config asks; deep mode's ~100 confirmations from one
-                        // address within a minute (on real time: this property sets no clock)
-                        // answered 429 on a fast machine
-                        $this->withServerVariables(['REMOTE_ADDR' => sprintf('10.%d.%d.%d', 10 + intdiv($run, 250), $run % 250, $partitionId === self::KNOWN ? 1 : 2)]);
-                        $agreed = $this->postJson('/api/auth/email/confirm-change', ['token' => (string) $query['token']]);
-                        $transcript[] = $this->seen($agreed, $partitionId);
+                        $agreed = $this->asAdmin($admins, 'system', $partitionId, 'POST', "/api/users/{$id}/email-proposal/approve");
+                        $transcript[] = $this->seenByAdmin($agreed, $partitionId, [$id]);
                     }
-                } else {
-                    $agreed = $this->asAdmin($admins, 'system', $partitionId, 'POST', "/api/users/{$id}/email-proposal/approve");
-                    $transcript[] = $this->seenByAdmin($agreed, $partitionId, [$id]);
-                }
-                if ($free) {
-                    $this->assertSame(200, $agreed?->status(), 'the confirmation / approval itself works: '.$agreed?->getContent());
-                }
-                $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'GET', "/api/users/{$id}"), $partitionId, [$id]);
+                    if ($free) {
+                        $this->assertSame(200, $agreed?->status(), 'the confirmation / approval itself works: '.$agreed?->getContent());
+                    }
+                    $transcript[] = $this->seenByAdmin($this->asAdmin($admins, $who, $partitionId, 'GET', "/api/users/{$id}"), $partitionId, [$id]);
 
-                return $transcript;
-            };
+                    // the admin's "send a link": the mode's link (passkeys_only: the recovery link) to
+                    // the verified address only - the account's own, or (none) nothing
+                    $link = $this->asAdmin($admins, $who, $partitionId, 'POST', "/api/users/{$id}/password-reset-link");
+                    if ($free) {
+                        $this->assertSame($verified ? 200 : 422, $link->status(), 'the link itself is the mode\'s: '.$link->getContent());
+                        if ($verified) {
+                            $this->assertSame($mode === 'passkeys_only'
+                                ? 'A recovery link has been sent to the email address on the account: its holder sets up a new passkey with it.'
+                                : 'A password reset link has been sent to the email address on the account.', $link->json('result.message'));
+                        }
+                    }
+                    $transcript[] = $this->seenByAdmin($link, $partitionId, [$id]);
 
-            $this->assertSameTranscripts($play(self::KNOWN), $play(self::UNKNOWN), [$address, $who, $verified]);
+                    return $transcript;
+                };
+
+                $this->assertSameTranscripts($play(self::KNOWN), $play(self::UNKNOWN), [$address, $who, $verified, $mode]);
+            }
         });
     }
 
