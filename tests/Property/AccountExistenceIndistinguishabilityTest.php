@@ -371,7 +371,12 @@ final class AccountExistenceIndistinguishabilityTest extends PropertyTestCase
                         // before (a fresh request in production has no user; with one, PartitionScope
                         // would deny the account's lookup)
                         $this->app['auth']->forgetGuards();
-                        $this->withServerVariables(['REMOTE_ADDR' => $partitionId === self::KNOWN ? '10.9.0.1' : '10.9.0.2']);
+                        // an address of its own for every run: confirm-change is behind
+                        // EmailRateLimitMiddleware, per address and path, at most 100 a minute
+                        // whatever the config asks; deep mode's ~100 confirmations from one
+                        // address within a minute (on real time: this property sets no clock)
+                        // answered 429 on a fast machine
+                        $this->withServerVariables(['REMOTE_ADDR' => sprintf('10.%d.%d.%d', 10 + intdiv($run, 250), $run % 250, $partitionId === self::KNOWN ? 1 : 2)]);
                         $agreed = $this->postJson('/api/auth/email/confirm-change', ['token' => (string) $query['token']]);
                         $transcript[] = $this->seen($agreed, $partitionId);
                     }

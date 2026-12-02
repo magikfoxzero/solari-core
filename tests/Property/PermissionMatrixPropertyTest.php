@@ -66,6 +66,8 @@ class PermissionMatrixPropertyTest extends PropertyTestCase
         '#^(GET|POST) api/system/(info|maintenance/)#' => ['system', 'SystemController: instance information and maintenance, system users only'],
         '#^\w+ api/groups#' => ['admin', 'GroupController: groups are managed by the partition\'s admin (PERMISSIONS.md, Partition Admin)'],
         '#^(GET|POST|DELETE) api/users($|/\{userId\}|/soft-banned)#' => ['admin', 'IdentityController / UserSoftBanController / PermissionController: users are managed by the partition\'s admin'],
+        '#^POST api/users/\{id\}/email-proposal/approve$#' => ['system', 'IdentityController::approveEmailProposal: an address proposed for an account without a verified one is approved by a system user; the partition\'s admin is refused (owner\'s answer 16, 2026-12-01)'],
+        '#^POST api/users/\{id\}/password-reset-link$#' => ['admin', 'IdentityController::sendPasswordResetLink: a system user, or the admin of the target\'s partition (owner\'s answer 2, 2026-12-01)'],
         '#^(POST api/partitions|DELETE api/partitions/\{id\})$#' => ['system', 'creating and deleting partitions is instance administration (PartitionController::store/destroy)'],
         '#^\w+ api/partitions#' => ['admin', 'PartitionController / PartitionAppsController: the partition\'s admin manages it, its users and its apps'],
         '#^(POST api/permissions|(PUT|DELETE) api/permissions/\{id\}|GET api/permissions/types)$#' => ['system', 'permissions are created, changed and deleted by system users only (PERMISSIONS.md, Permission Management Access)'],
