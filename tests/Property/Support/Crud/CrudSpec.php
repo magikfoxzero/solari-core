@@ -9,8 +9,101 @@ namespace NewSolari\Core\Tests\Property\Support\Crud;
  */
 final class CrudSpec
 {
-    /** The record's privacy field (MiniAppBase::getPrivacyField()). */
-    public string $privacyField = 'is_public';
+    /** Every operation the harness knows. */
+    public const OPERATIONS = ['create', 'show', 'update', 'delete', 'restore', 'list', 'search', 'export'];
+
+    /**
+     * The record's privacy field (MiniAppBase::getPrivacyField()); null for a module without one
+     * (news: partition-wide content; its read rule is its own, $readRule).
+     */
+    public ?string $privacyField = 'is_public';
+
+    // ------------------------------------------------------------------ model extensions (CRUD-2)
+    // Each defaults to the generic behaviour of the eleven wave-1 modules; a module that differs
+    // states how in its spec, from its own documented rules, never by calling its code.
+
+    /** The operations the module's routes offer: the others are never generated. @var list<string> */
+    public array $operations = self::OPERATIONS;
+
+    /**
+     * Fields the server derives on a write: fn (array $values, string $op, ?array $current, array $sent): array,
+     * the record's fields after the server's own changes (a folder's path from its name, an
+     * event's end date from its start, news' published_at when it is published), applied before
+     * $rule; $sent holds the fields the request sent (name => stored value, or null).
+     */
+    public ?\Closure $derive = null;
+
+    /**
+     * Who reads a live record of the working partition (show, list, search, export):
+     * fn (CrudReference $m, string $actor, string $partition, array $rec): bool. Null: core's rule
+     * (system user, partition admin, owner, public).
+     */
+    public ?\Closure $readRule = null;
+
+    /** Who changes or deletes one: the same signature. Null: core's rule (system user, admin, owner). */
+    public ?\Closure $writeRule = null;
+
+    /**
+     * A refusal before the record is looked up (after a FormRequest's field rules when
+     * $validatesBeforeLookup): fn (CrudReference $m, string $actor, string $partition, string $op): ?int,
+     * e.g. writes for administrators only (login banners: 403 for anyone else).
+     */
+    public ?\Closure $gate = null;
+
+    /** What show answers for a record of the caller's partition they may not read (null: $forbiddenStatus). */
+    public ?int $forbiddenReadStatus = null;
+
+    /** The record in a create / show / update answer: fn (array $json, string $op): mixed (null: result.<itemKey>). */
+    public ?\Closure $itemFrom = null;
+
+    /** A list answer's records and total: fn (array $json): array{0: mixed, 1: mixed} (null: result.<listKey>, result.pagination.total). */
+    public ?\Closure $listFrom = null;
+
+    /** A search answer's records and total (null total: the route reports none). Null: as $listFrom, under $searchKey. */
+    public ?\Closure $searchFrom = null;
+
+    /** An export answer's data: fn (array $json, string $text, string $format): mixed, the rows (json) or the CSV text. */
+    public ?\Closure $exportFrom = null;
+
+    /** A shorter term (after trimming) finds nothing, 200 (invoices: 2). */
+    public int $searchMinLength = 1;
+
+    /** The search answers at most this many records, with no total (null: paged as the list). */
+    public ?int $searchLimit = null;
+
+    /**
+     * The records every sequence starts with, made through the API: [actor, public, partition
+     * header ('A' or 'B', for the system user; null: the actor's home)].
+     *
+     * @var list<array{0: string, 1: bool, 2: ?string}>
+     */
+    public array $seedPlan = [['a_owner', false, null], ['a_member', true, null], ['b_member', false, null], ['b_member', true, null]];
+
+    /** The module's permissions withheld from an actor: actor => actions (news: 'manage'). @var array<string, list<string>> */
+    public array $withheld = [];
+
+    /** The delete route: fn (string $id): array{0: string, 1: string} method and path (null: DELETE basePath/id). */
+    public ?\Closure $deleteRoute = null;
+
+    /**
+     * More world than the partitions and actors (rows a field refers to, a table of another
+     * service the module reads): fn (\Illuminate\Foundation\Testing\TestCase $t, array $actors): void,
+     * run once per test before the seed records.
+     */
+    public ?\Closure $world = null;
+
+    /** The list takes `?<privacyField>=` as a filter (invoices' own list does not: false). */
+    public bool $privacyFilter = true;
+
+    /**
+     * A create records its author as the last writer (updated_by), as MiniAppBase does; false for a
+     * controller of its own that leaves updated_by null until the first update (none today: support's
+     * FAQ and invoices did until 2026-12-02, SUP-10 and INVC-12).
+     */
+    public bool $updatedByOnCreate = true;
+
+    /** Outcomes this module's run need not reach (and why, in $excluded): e.g. 'update 403' where no member may update. @var list<string> */
+    public array $unreachable = [];
 
     /**
      * The routes validate the body before they look the record up (a FormRequest): a refused body
@@ -84,10 +177,13 @@ final class CrudSpec
         public readonly array $fields,
         public readonly array $seedBody,
     ) {
-        $names = array_map(fn (CrudField $f) => $f->name, $fields);
-        if (! in_array($this->privacyField, $names, true)) {
-            throw new \LogicException("{$module}: the spec has no {$this->privacyField} field");
-        }
+        // (the privacy field is checked by the harness's setUp: a spec may set it to null after this)
+    }
+
+    /** Whether the module offers $op. */
+    public function offers(string $op): bool
+    {
+        return in_array($op, $this->operations, true);
     }
 
     public function field(string $name): CrudField

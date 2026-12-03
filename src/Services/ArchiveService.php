@@ -19,7 +19,13 @@ use NewSolari\Core\Support\ArrayShape;
  * chunk_delay_ms are ints, archive_purge_days an int or null): they are read with the checking
  * getters, and a value of the wrong type is a misconfiguration (a logged 500).
  *
- * @phpstan-type TableConfig array{priority: int, enabled: bool, cascade: list<string>}
+ * Archives keep no credentials (FIXUP-4, 2026-12-02; the coordinator's decision for the owner's
+ * review): a table's `scrub` columns (archive.tables.<table>.scrub, e.g. identity_users'
+ * password_hash) are null in every archive copy of its rows; every other column is copied as it is.
+ * Until then an archived user's password hash and recovery token stayed in identity_users_archive
+ * until archive:purge (never, while ARCHIVE_PURGE_DAYS is unset).
+ *
+ * @phpstan-type TableConfig array{priority: int, enabled: bool, cascade: list<string>, scrub: list<string>}
  */
 class ArchiveService
 {
@@ -74,9 +80,15 @@ class ArchiveService
         $cutoffDate = $ignoreRetention ? now() : now()->subDays($retentionDays);
         $totalArchived = 0;
         $totalFailed = 0;
+        $totalSkipped = 0;
 
         try {
-            // Process in batches
+            // Process in batches, in record_id order after the last batch's last id: a record that
+            // fails or is skipped stays in the table (deleted, past retention) and was fetched
+            // again by every next batch, so one such record made this loop endless (CORE-REL,
+            // 2026-12-02: a deleted task with a checklist, whose foreign key refuses the task's
+            // delete; the nightly archive:records then never finished)
+            $after = null;
             while (true) {
                 $query = DB::table($tableName)
                     ->where('deleted', true);
@@ -90,15 +102,21 @@ class ArchiveService
                     $query->where('partition_id', $partitionId);
                 }
 
-                $records = $query->limit($batchSize)->get();
+                if ($after !== null) {
+                    $query->where('record_id', '>', $after);
+                }
+
+                $records = $query->orderBy('record_id')->limit($batchSize)->get();
 
                 if ($records->isEmpty()) {
                     break;
                 }
+                $after = self::recordIdOf($records->last());
 
                 $batchResult = $this->archiveBatch($tableName, $archiveTable, $records);
                 $totalArchived += $batchResult['archived'];
                 $totalFailed += $batchResult['failed'];
+                $totalSkipped += $batchResult['skipped'];
 
                 // Delay between batches to reduce database load
                 if ($chunkDelayMs > 0) {
@@ -111,6 +129,7 @@ class ArchiveService
                 $childResult = $this->archiveOrphanedChildren($childTable, $tableName, $partitionId);
                 $totalArchived += $childResult['archived'];
                 $totalFailed += $childResult['failed'];
+                $totalSkipped += $childResult['skipped'];
             }
 
             $this->logArchiveOperation($tableName, $partitionId, $totalArchived, $totalFailed);
@@ -119,7 +138,7 @@ class ArchiveService
                 table: $tableName,
                 archived: $totalArchived,
                 failed: $totalFailed,
-                skipped: 0,
+                skipped: $totalSkipped,
                 message: 'Archive completed successfully'
             );
         } catch (\Exception $e) {
@@ -134,7 +153,7 @@ class ArchiveService
                 table: $tableName,
                 archived: $totalArchived,
                 failed: $totalFailed,
-                skipped: 0,
+                skipped: $totalSkipped,
                 message: 'Archive failed: '.$e->getMessage()
             );
         }
@@ -534,38 +553,50 @@ class ArchiveService
     }
 
     /**
-     * Archive a batch of records.
+     * Archive a batch of records, each with its dependants - the rows of its table's `cascade`
+     * tables that name it, and theirs in turn - in one transaction per record: the dependants
+     * first, deepest first, then the record.
+     *
+     * Until 2026-12-02 (CORE-REL) a record was deleted from its table before its dependants were
+     * looked at (archiveOrphanedChildren() ran after every batch): a dependant whose foreign key
+     * refuses the delete (task_checklists.task_id) made its record fail on every run, and one
+     * whose key cascades (investigation and event-plan nodes, youtube videos) was hard-deleted by
+     * the database and never reached its archive table. A record is now skipped - left where it
+     * is, counted as skipped - while a dependant of it is not deleted, a dependant table has no
+     * archive table, or a row of another table names it through a foreign key: archiving it
+     * would delete, orphan or change that row.
      *
      * @param  Collection<int, \stdClass>  $records
-     * @return array{archived: int, failed: int}
+     * @return array{archived: int, failed: int, skipped: int}
      */
     protected function archiveBatch(string $sourceTable, string $archiveTable, Collection $records): array
     {
         $archived = 0;
         $failed = 0;
+        $skipped = 0;
 
         foreach ($records as $record) {
             try {
-                DB::transaction(function () use ($sourceTable, $archiveTable, $record, &$archived) {
-                    // Convert to array and add archive metadata
-                    $data = (array) $record;
-                    $originalRecordId = $data['record_id'];
+                $recordId = self::recordIdOf($record);
+                $plan = $this->dependantPlan($sourceTable, $recordId, [$sourceTable.':'.$recordId => true]);
+                if (is_string($plan)) {
+                    $skipped++;
+                    Log::info('Archive skipped a record', [
+                        'table' => $sourceTable,
+                        'record_id' => $recordId,
+                        'reason' => $plan,
+                    ]);
 
-                    // Rename record_id to original_record_id for archive
-                    unset($data['record_id']);
-                    $data['original_record_id'] = $originalRecordId;
-                    $data['archived_at'] = now();
-                    $data['archived_by'] = 'system-archive-daemon';
+                    continue;
+                }
 
-                    // Insert into archive table
-                    DB::table($archiveTable)->insert($data);
+                $archived += DB::transaction(function () use ($sourceTable, $archiveTable, $record, $plan): int {
+                    foreach ($plan as [$table, $row]) {
+                        $this->moveToArchive($table, $this->getArchiveTableName($table), $row);
+                    }
+                    $this->moveToArchive($sourceTable, $archiveTable, $record);
 
-                    // Delete from source table
-                    DB::table($sourceTable)
-                        ->where('record_id', $originalRecordId)
-                        ->delete();
-
-                    $archived++;
+                    return count($plan) + 1;
                 });
             } catch (\Exception $e) {
                 $failed++;
@@ -577,27 +608,215 @@ class ArchiveService
             }
         }
 
-        return ['archived' => $archived, 'failed' => $failed];
+        return ['archived' => $archived, 'failed' => $failed, 'skipped' => $skipped];
+    }
+
+    /**
+     * Copy one row to its archive table (record_id as original_record_id, with the archive's
+     * metadata; its table's `scrub` columns null: archives keep no credentials) and delete it from
+     * its table. A row that is gone already (another run archived it) throws, so the caller's
+     * transaction rolls back and nothing is archived twice.
+     */
+    private function moveToArchive(string $table, string $archiveTable, \stdClass $row): void
+    {
+        $data = (array) $row;
+        $originalRecordId = self::recordIdOf($row);
+
+        unset($data['record_id']);
+        foreach ($this->getTableConfig($table)['scrub'] ?? [] as $column) {
+            if (array_key_exists($column, $data)) {
+                $data[$column] = null;
+            }
+        }
+        $data['original_record_id'] = $originalRecordId;
+        $data['archived_at'] = now();
+        $data['archived_by'] = 'system-archive-daemon';
+
+        DB::table($archiveTable)->insert($data);
+
+        $deleted = DB::table($table)->where('record_id', $originalRecordId)->delete();
+        if ($deleted !== 1) {
+            throw new \RuntimeException("{$table} {$originalRecordId} was not in its table to archive");
+        }
+    }
+
+    /**
+     * The dependants to archive with a record, deepest first, or why it cannot be archived now.
+     *
+     * @param  array<string, true>  $path  table:record_id of the record and its ancestors (a cycle of cascade config is refused)
+     * @return list<array{string, \stdClass}>|string
+     */
+    protected function dependantPlan(string $table, string $recordId, array $path): array|string
+    {
+        $plan = [];
+        $planned = [];
+        $declared = [];
+
+        foreach ($this->getTableConfig($table)['cascade'] ?? [] as $childTable) {
+            if (! Schema::hasTable($childTable)) {
+                continue;
+            }
+            $columns = $this->columnsNaming($childTable, $table);
+            if ($columns === []) {
+                // no column of it names this table: no dependant this service can find (as before)
+                continue;
+            }
+            $declared[$childTable] = $columns;
+
+            $rows = DB::table($childTable)
+                ->where(function ($q) use ($columns, $recordId) {
+                    foreach ($columns as $column) {
+                        $q->orWhere($column, $recordId);
+                    }
+                })
+                ->orderBy('record_id')
+                ->get();
+            if ($rows->isEmpty()) {
+                continue;
+            }
+            if (! Schema::hasTable($this->getArchiveTableName($childTable))) {
+                return "it has dependants in {$childTable}, which has no archive table";
+            }
+
+            foreach ($rows as $row) {
+                $childId = self::recordIdOf($row);
+                $key = $childTable.':'.$childId;
+                if (isset($planned[$key])) {
+                    continue;
+                }
+                if (! self::isDeletedRow($row)) {
+                    return "its dependant {$key} is not deleted";
+                }
+                if (isset($path[$key])) {
+                    return "its dependants lead back to {$key}";
+                }
+                $sub = $this->dependantPlan($childTable, $childId, $path + [$key => true]);
+                if (is_string($sub)) {
+                    return $sub;
+                }
+                foreach ($sub as $entry) {
+                    $subKey = $entry[0].':'.self::recordIdOf($entry[1]);
+                    if (! isset($planned[$subKey])) {
+                        $planned[$subKey] = true;
+                        $plan[] = $entry;
+                    }
+                }
+                $planned[$key] = true;
+                $plan[] = [$childTable, $row];
+            }
+        }
+
+        // A row of any other table whose foreign key names the record: its delete would be
+        // refused, cascade to that row, or null its key
+        foreach ($this->foreignKeysTo($table) as [$otherTable, $column]) {
+            if (in_array($column, $declared[$otherTable] ?? [], true)) {
+                continue;
+            }
+            $query = DB::table($otherTable)->where($column, $recordId);
+            if ($otherTable === $table) {
+                $query->where('record_id', '!=', $recordId);
+            }
+            if ($query->exists()) {
+                return "{$otherTable}.{$column} names it";
+            }
+        }
+
+        return $plan;
+    }
+
+    /**
+     * The columns of $childTable that name a $parentTable record: its single-column foreign keys to
+     * $parentTable.record_id, and the {singular_parent}_id column of the naming convention.
+     *
+     * @return list<string>
+     */
+    private function columnsNaming(string $childTable, string $parentTable): array
+    {
+        $columns = [];
+        foreach ($this->foreignKeysTo($parentTable) as [$table, $column]) {
+            if ($table === $childTable) {
+                $columns[] = $column;
+            }
+        }
+        $conventional = $this->getParentForeignKey($parentTable);
+        if (! in_array($conventional, $columns, true) && Schema::hasColumn($childTable, $conventional)) {
+            $columns[] = $conventional;
+        }
+
+        return $columns;
+    }
+
+    /** @var array<string, list<array{string, string}>>|null table => [referencing table, column] */
+    private ?array $foreignKeys = null;
+
+    /**
+     * Every single-column foreign key to $table.record_id, as [referencing table, column] (read
+     * from the schema once per service instance).
+     *
+     * @return list<array{string, string}>
+     */
+    private function foreignKeysTo(string $table): array
+    {
+        if ($this->foreignKeys === null) {
+            $this->foreignKeys = [];
+            // this connection's schema only (MySQL lists every database's tables without one)
+            foreach (Schema::getTables(Schema::getCurrentSchemaListing()) as $info) {
+                $name = $info['name'];
+                // each key: name, columns (a list), foreign_schema, foreign_table, foreign_columns
+                // (a list), on_update, on_delete - the schema builder types it as a plain array
+                foreach (Schema::getForeignKeys($info['schema_qualified_name']) as $key) {
+                    $columns = is_array($key) ? ($key['columns'] ?? null) : null;
+                    $foreignTable = is_array($key) ? ($key['foreign_table'] ?? null) : null;
+                    $foreignColumns = is_array($key) ? ($key['foreign_columns'] ?? null) : null;
+                    if (is_array($columns) && count($columns) === 1 && is_string($columns[0] ?? null)
+                        && is_string($foreignTable) && $foreignColumns === ['record_id']) {
+                        $this->foreignKeys[$foreignTable][] = [$name, $columns[0]];
+                    }
+                }
+            }
+        }
+
+        return $this->foreignKeys[$table] ?? [];
+    }
+
+    /** A row's record_id (every archived table's key is a string record_id). */
+    private static function recordIdOf(mixed $row): string
+    {
+        $id = $row instanceof \stdClass ? ($row->record_id ?? null) : null;
+        if (! is_string($id)) {
+            throw new \UnexpectedValueException('A row to archive has no string record_id');
+        }
+
+        return $id;
+    }
+
+    /** Whether a raw row's boolean 'deleted' column is set (true, 1 or '1', as the driver returns it). */
+    private static function isDeletedRow(\stdClass $row): bool
+    {
+        $deleted = $row->deleted ?? null;
+
+        return $deleted === true || $deleted === 1 || $deleted === '1';
     }
 
     /**
      * Archive orphaned child records (children whose parents have been archived).
      *
-     * @return array{archived: int, failed: int}
+     * @return array{archived: int, failed: int, skipped: int}
      */
     protected function archiveOrphanedChildren(string $childTable, string $parentTable, ?string $partitionId): array
     {
         $archived = 0;
         $failed = 0;
+        $skipped = 0;
 
         // Skip if child table doesn't exist or isn't configured
         if (! Schema::hasTable($childTable)) {
-            return ['archived' => $archived, 'failed' => $failed];
+            return ['archived' => $archived, 'failed' => $failed, 'skipped' => $skipped];
         }
 
         $childArchiveTable = $this->getArchiveTableName($childTable);
         if (! Schema::hasTable($childArchiveTable)) {
-            return ['archived' => $archived, 'failed' => $failed];
+            return ['archived' => $archived, 'failed' => $failed, 'skipped' => $skipped];
         }
 
         // Get the foreign key column name (convention: {singular_parent}_id)
@@ -607,13 +826,15 @@ class ArchiveService
         // run filters on (see unarchivableReason())
         if (! Schema::hasColumn($childTable, $parentFk)
             || ($partitionId && ! Schema::hasColumn($childTable, 'partition_id'))) {
-            return ['archived' => $archived, 'failed' => $failed];
+            return ['archived' => $archived, 'failed' => $failed, 'skipped' => $skipped];
         }
 
         $batchSize = Config::integer('archive.batch_size', 500);
         $chunkDelayMs = Config::integer('archive.chunk_delay_ms', 100);
 
-        // Find child records where parent no longer exists in main table
+        // Find child records where parent no longer exists in main table, in record_id order
+        // after the last batch (a failed or skipped orphan stays: see archiveTable())
+        $after = null;
         while (true) {
             $query = DB::table($childTable)
                 ->whereNotExists(function ($q) use ($parentTable, $childTable, $parentFk) {
@@ -627,22 +848,28 @@ class ArchiveService
                 $query->where("{$childTable}.partition_id", $partitionId);
             }
 
-            $orphans = $query->limit($batchSize)->get();
+            if ($after !== null) {
+                $query->where("{$childTable}.record_id", '>', $after);
+            }
+
+            $orphans = $query->orderBy("{$childTable}.record_id")->limit($batchSize)->get();
 
             if ($orphans->isEmpty()) {
                 break;
             }
+            $after = self::recordIdOf($orphans->last());
 
             $batchResult = $this->archiveBatch($childTable, $childArchiveTable, $orphans);
             $archived += $batchResult['archived'];
             $failed += $batchResult['failed'];
+            $skipped += $batchResult['skipped'];
 
             if ($chunkDelayMs > 0) {
                 usleep($chunkDelayMs * 1000);
             }
         }
 
-        return ['archived' => $archived, 'failed' => $failed];
+        return ['archived' => $archived, 'failed' => $failed, 'skipped' => $skipped];
     }
 
     /**
@@ -761,8 +988,9 @@ class ArchiveService
     }
 
     /**
-     * archive.tables, every entry read with its defaults (priority 99, enabled, no cascade). Our
-     * own config: an entry of the wrong shape is a MalformedDataException naming it (a logged 500).
+     * archive.tables, every entry read with its defaults (priority 99, enabled, no cascade, nothing
+     * scrubbed). Our own config: an entry of the wrong shape is a MalformedDataException naming it
+     * (a logged 500).
      *
      * @return array<string, TableConfig>
      */
@@ -776,6 +1004,7 @@ class ArchiveService
                 'priority' => ArrayShape::intOrNull($entry, 'priority') ?? 99,
                 'enabled' => ArrayShape::boolOrNull($entry, 'enabled') ?? true,
                 'cascade' => array_key_exists('cascade', $entry) ? ArrayShape::stringList($entry, 'cascade') : [],
+                'scrub' => array_key_exists('scrub', $entry) ? ArrayShape::stringList($entry, 'scrub') : [],
             ];
         }
 

@@ -115,6 +115,11 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $probe = DB::selectOne("SELECT CASE WHEN 'a_' LIKE 'a\\_' THEN 1 ELSE 0 END AS m");
         $this->likeEscapes = (int) ($probe->m ?? 0) === 1;
         $this->hasDeletedBy = Schema::hasColumn($this->spec->table, 'deleted_by');
+        $names = array_map(fn (CrudField $f) => $f->name, $this->spec->fields);
+        if ($this->spec->privacyField !== null) {
+            $this->assertContains($this->spec->privacyField, $names, "{$this->spec->module}: the spec has no {$this->spec->privacyField} field");
+        }
+        $this->assertSame([], array_diff($this->spec->operations, CrudSpec::OPERATIONS), "{$this->spec->module}: unknown operations in the spec");
         foreach ($this->spec->fields as $f) {
             // a field that is no column would be compared with nothing
             $this->assertTrue(Schema::hasColumn($this->spec->table, $f->name), "{$this->spec->module}: the spec's field {$f->name} is not a column of {$this->spec->table}");
@@ -147,6 +152,9 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         });
 
         $this->buildWorld();
+        if ($this->spec->world !== null) {
+            ($this->spec->world)($this, $this->actors);
+        }
         $this->base = new CrudReference($this->spec, $this->actors, $this->mysql);
         $this->seedRecords();
     }
@@ -182,17 +190,29 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         // an admins group of A
         $groupModel = \NewSolari\Identity\Models\Group::class;
         $permissionModel = \NewSolari\Identity\Models\Permission::class;
+        // (an actor with withheld actions, CrudSpec::$withheld, is in a group of its own with the rest)
         foreach ([self::PA => ['a_owner', 'a_member', 'a_admin'], self::PB => ['b_member']] as $pid => $members) {
-            $group = $groupModel::create(['record_id' => "crud-group-{$pid}", 'name' => 'CRUD members', 'partition_id' => $pid, 'is_active' => true]);
+            $permissions = [];
             foreach (['create', 'read', 'update', 'delete', 'export', 'manage'] as $action) {
-                $permission = $permissionModel::create([
+                $permissions[$action] = $permissionModel::create([
                     'record_id' => "crud-perm-{$pid}-{$action}", 'name' => $this->spec->permissionPrefix.'.'.$action,
                     'permission_type' => ucfirst($action), 'entity_type' => $this->spec->module, 'partition_id' => $pid,
-                ]);
-                $group->assignPermission($permission->record_id);
+                ])->record_id;
             }
+            $groups = [];
             foreach ($members as $member) {
-                $group->addUser($this->actors[$member]['id']);
+                $withheld = $this->spec->withheld[$member] ?? [];
+                $key = $withheld === [] ? 'members' : $member;
+                if (! isset($groups[$key])) {
+                    $groups[$key] = $groupModel::create(['record_id' => "crud-group-{$pid}".($key === 'members' ? '' : "-{$key}"),
+                        'name' => 'CRUD '.$key, 'partition_id' => $pid, 'is_active' => true]);
+                    foreach ($permissions as $action => $permissionId) {
+                        if (! in_array($action, $withheld, true)) {
+                            $groups[$key]->assignPermission($permissionId);
+                        }
+                    }
+                }
+                $groups[$key]->addUser($this->actors[$member]['id']);
             }
         }
         $admins = $groupModel::create(['record_id' => 'crud-group-admins', 'name' => 'CRUD admins', 'partition_id' => self::PA, 'is_active' => true]);
@@ -204,13 +224,16 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $admins->addUser($this->actors['a_admin']['id']);
     }
 
-    /** Four records through the API: A's owner private, A's member public, B's member one of each. */
+    /**
+     * The seed records through the API (CrudSpec::$seedPlan; by default A's owner private, A's
+     * member public, B's member one of each).
+     */
     private function seedRecords(): void
     {
-        $plan = [['a_owner', false], ['a_member', true], ['b_member', false], ['b_member', true]];
         // a word of its own in each seed's text fields, so a search can match one record alone
-        $tokens = ['qoph', 'resh', 'shin', 'tav'];
-        foreach ($plan as $i => [$actor, $public]) {
+        $tokens = ['qoph', 'resh', 'shin', 'tav', 'aleph', 'beth'];
+        foreach ($this->spec->seedPlan as $i => [$actor, $public, $seedHeader]) {
+            $header = match ($seedHeader) { 'A' => self::PA, 'B' => self::PB, default => null };
             $body = $this->spec->seedBody;
             foreach ($this->spec->fields as $f) {
                 if (isset($body[$f->name]) && is_string($body[$f->name])
@@ -219,22 +242,25 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                     $body[$f->name] .= ' '.$tokens[$i];
                 }
             }
-            $body[$this->spec->privacyField] = $public;
+            if ($this->spec->privacyField !== null) {
+                $body[$this->spec->privacyField] = $public;
+            }
             $outcomes = [];
             foreach ($body as $k => $v) {
                 $outcomes[$k] = ['ok', $v];
             }
-            $partition = $this->actors[$actor]['home'];
+            $partition = $this->base->workingPartition($actor, $header);
             $eval = $this->base->evaluate('create', $outcomes, null, $partition, null);
             $this->assertTrue($eval['ok'], 'the spec\'s seed body is not valid by its own rules: '.implode('; ', $eval['reasons']));
-            [$status, $json, $text] = $this->send($actor, null, 'POST', $this->spec->basePath, $body);
-            $item = $json['result'][$this->spec->itemKey] ?? null;
+            [$status, $json, $text] = $this->send($actor, $header, 'POST', $this->spec->basePath, $body);
+            $item = $this->itemOf($json, 'create');
             $this->assertSame(201, $status, "seed create as {$actor} answered {$status}: ".substr($text, 0, 800));
             $this->assertIsArray($item, 'seed create: no result.'.$this->spec->itemKey.': '.substr($text, 0, 800));
             $id = (string) $item['record_id'];
             $this->base->records[$id] = [
-                'partition' => $partition, 'owner' => $this->actors[$actor]['id'], 'updated_by' => $this->actors[$actor]['id'],
-                'fields' => $eval['values'], 'deleted' => false, 'deleted_by' => null,
+                'partition' => $partition, 'owner' => $this->actors[$actor]['id'],
+                'updated_by' => $this->spec->updatedByOnCreate ? $this->actors[$actor]['id'] : null,
+                'fields' => $this->fillAssigned($eval['values'], $item, $this->base, $partition, "seed {$i}"), 'deleted' => false, 'deleted_by' => null,
             ];
             $this->base->order[] = $id;
         }
@@ -258,6 +284,27 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $this->reached = [];
         if ($this->spec->forbiddenStatus !== 403) { // the module answers no 403 (it hides the record)
             $mustReach = array_values(array_filter($mustReach, fn (string $o) => ! str_ends_with($o, ' 403')));
+        }
+        // outcomes of operations the module does not offer, and those its spec names unreachable
+        $needs = ['restore' => 'delete', 'cross-partition 404' => null, 'null cleared' => 'update', 'list hit' => 'list',
+            'search hit' => 'search', 'search miss' => 'search'];
+        $mustReach = array_values(array_filter($mustReach, function (string $o) use ($needs): bool {
+            if (in_array($o, $this->spec->unreachable, true)) {
+                return false;
+            }
+            $op = array_key_exists($o, $needs) ? $needs[$o] : explode(' ', $o)[0];
+            if ($o === 'cross-partition 404') {
+                return $this->spec->offers('show') || $this->spec->offers('update') || $this->spec->offers('delete');
+            }
+
+            return $op === null || ($this->spec->offers($op) && ($o !== 'restore' || $this->spec->offers('restore')));
+        }));
+        if ($this->spec->forbiddenReadStatus !== null && $this->spec->forbiddenReadStatus !== 403) {
+            $mustReach = array_values(array_filter($mustReach, fn (string $o) => $o !== 'show 403'));
+        }
+        // a unique field's refusal must be reached too (CRUD-2: decodeBody() copies taken values)
+        if (array_filter($this->spec->fields, fn (CrudField $f) => $f->uniqueInPartition) !== [] && ! in_array('unique taken', $this->spec->unreachable, true)) {
+            $mustReach[] = 'unique taken';
         }
         // at least $count sequences; then on (up to 4x) while a required outcome is still unreached,
         // so a seed that happens to miss a rare outcome (a member reading another's private record)
@@ -318,10 +365,14 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $r = new CrudRandom($caseSeed);
         $length = $r->int(1, $this->spec->maxSteps);
         $commands = [];
+        // the weights of the operations the module offers (restore needs a delete to undo)
+        $weights = [];
+        foreach (['create' => 23, 'show' => 11, 'update' => 24, 'delete' => 9, 'restore' => 6, 'list' => 10, 'search' => 11, 'export' => 6] as $op => $w) {
+            $weights[$op] = $this->spec->offers($op) && ($op !== 'restore' || $this->spec->offers('delete')) ? $w : 0;
+        }
         for ($k = 0; $k < $length; $k++) {
-            $op = $k === 0 && $r->chance(0.6) ? 'create' : $r->weighted([
-                'create' => 23, 'show' => 11, 'update' => 24, 'delete' => 9, 'restore' => 6, 'list' => 10, 'search' => 11, 'export' => 6,
-            ]);
+            $first = $k === 0 && $r->chance(0.6); // (drawn for every module: the same seeds decode alike)
+            $op = $first && $this->spec->offers('create') ? 'create' : $r->weighted($weights);
             $commands[] = $this->decodeCommand($op, $r);
         }
 
@@ -388,6 +439,12 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 continue;
             }
             [$value, $outcome] = $f->generate($r, $op);
+            if ($f->uniqueInPartition && $r->chance(0.25)) {
+                // the value another record has (named by slot, resolved when the step runs): a
+                // taken value is the rule's refusal, the same value in the other partition is not
+                // (CRUD-2: a generated collision was too rare to test the rule)
+                [$value, $outcome] = [['@copy', $f->name, $r->int(0, 999)], ['copy']];
+            }
             $body[$f->name] = $value;
             $outcomes[$f->name] = $outcome;
         }
@@ -421,7 +478,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     {
         $enums = array_values(array_filter($this->spec->fields, fn (CrudField $f) => $f->listFilter && $f->kind === CrudField::ENUM));
         $hidden = array_values(array_filter($this->spec->fields, fn (CrudField $f) => $f->hidden));
-        $kind = $r->weighted(['none' => 34, 'privacy' => 24, 'enum' => $enums === [] ? 0 : 16, 'unknown' => 10,
+        $kind = $r->weighted(['none' => 34, 'privacy' => $this->spec->privacyField === null || ! $this->spec->privacyFilter ? 0 : 24, 'enum' => $enums === [] ? 0 : 16, 'unknown' => 10,
             'meta' => $this->spec->sourceTracking ? 16 : 0, 'hidden' => $hidden === [] ? 0 : 8]);
 
         return match ($kind) {
@@ -498,6 +555,15 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         if ($op === 'restore') {
             return $this->opRestore($cmd, $m);
         }
+        // a copied value (decodeBody(): another record's value of a unique field) as that record holds it now
+        foreach (($cmd['body'] ?? []) as $key => $value) {
+            if (is_array($value) && ($value[0] ?? null) === '@copy') {
+                $source = $m->order === [] ? null : $m->records[$m->order[(int) $value[2] % count($m->order)]]['fields'][$value[1]] ?? null;
+                $copied = is_string($source) && $source !== CrudReference::ASSIGNED ? $source : 'alpha';
+                $cmd['body'][$key] = $copied;
+                $cmd['outcomes'][$key] = ['ok', $copied];
+            }
+        }
         $actor = $cmd['actor'];
         $header = match ($cmd['header']) {
             'A' => self::PA, 'B' => self::PB, 'own' => $this->actors[$actor]['home'], default => null,
@@ -516,6 +582,14 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         };
     }
 
+    /**
+     * CrudSpec::$gate's refusal for $op, or null.
+     */
+    private function gateRefusal(CrudReference $m, string $actor, string $partition, string $op): ?int
+    {
+        return $this->spec->gate !== null ? ($this->spec->gate)($m, $actor, $partition, $op) : null;
+    }
+
     /** @return array{0: string, 1: list<string>} */
     private function opCreate(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
     {
@@ -524,10 +598,13 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         [$status, $json, $text] = $this->send($actor, $header, 'POST', $this->spec->basePath, $body);
         $line = "{$who} POST /{$this->spec->basePath} ".self::short($body)." -> {$status}";
         $refusal = $this->partitionInputRefusal($actor, $header, $injected, $partition);
-        $this->expectStatus('create', $status, [$refusal ?? ($eval['ok'] ? 201 : 422)], $line, $text, $refusal !== null ? ['partition_id names another partition'] : $eval['reasons']);
-        $outcomes = ["create {$status}"];
+        $gate = $this->gateRefusal($m, $actor, $partition, 'create');
+        // a gate refuses before the plugin's rules, after a FormRequest's: an invalid body may be either
+        $allowed = $refusal !== null ? [$refusal] : ($gate === null ? [$eval['ok'] ? 201 : 422] : ($eval['ok'] ? [$gate] : [$gate, 422]));
+        $this->expectStatus('create', $status, $allowed, $line, $text, $refusal !== null ? ['partition_id names another partition'] : ($gate !== null ? ['refused before the record: '.$gate, ...$eval['reasons']] : $eval['reasons']));
+        $outcomes = ["create {$status}", ...self::takenOutcome($status, $eval['reasons'])];
         if ($status === 201) {
-            $item = $json['result'][$this->spec->itemKey] ?? null;
+            $item = $this->itemOf($json, 'create');
             if (! is_array($item) || ! is_string($item['record_id'] ?? null)) {
                 throw new CrudMismatch('create:shape', "201 without result.{$this->spec->itemKey}.record_id: ".substr($text, 0, 600), $line);
             }
@@ -535,8 +612,9 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             if (isset($m->records[$id]) || (isset($injected['record_id']) && $injected['record_id'] === $id)) {
                 throw new CrudMismatch('create:id', "the new record took the id {$id}, which the body named or another record has (record_id is the server's)", $line);
             }
-            $rec = ['partition' => $partition, 'owner' => $this->actors[$actor]['id'], 'updated_by' => $this->actors[$actor]['id'],
-                'fields' => $eval['values'], 'deleted' => false, 'deleted_by' => null];
+            $rec = ['partition' => $partition, 'owner' => $this->actors[$actor]['id'],
+                'updated_by' => $this->spec->updatedByOnCreate ? $this->actors[$actor]['id'] : null,
+                'fields' => $this->fillAssigned($eval['values'], $item, $m, $partition, $line), 'deleted' => false, 'deleted_by' => null];
             // Eloquent's create() returns the attributes it was given: a field the request did not
             // send and the plugin did not set (a column default) may be absent from this response;
             // the table comparison below checks what was stored
@@ -561,7 +639,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $line = "{$who} GET /{$this->spec->basePath}/{$label} -> {$status}";
         $this->expectStatus('show', $status, [$expected], $line, $text, []);
         if ($status === 200) {
-            $item = $json['result'][$this->spec->itemKey] ?? null;
+            $item = $this->itemOf($json, 'show');
             if (! is_array($item)) {
                 throw new CrudMismatch('show:shape', 'no result.'.$this->spec->itemKey.': '.substr($text, 0, 600), $line);
             }
@@ -576,7 +654,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     {
         [$id, $label] = $this->resolveTarget($cmd['target'], $m);
         $rec = $m->records[$id] ?? null;
-        $lookup = $m->writeStatus($actor, $partition, $id);
+        $lookup = $this->gateRefusal($m, $actor, $partition, 'update') ?? $m->writeStatus($actor, $partition, $id);
         $eval = $m->evaluate('update', $cmd['outcomes'], $rec['fields'] ?? null, $rec['partition'] ?? $partition, $id);
         if ($lookup === 200) {
             $allowed = [$eval['ok'] ? 200 : 422];
@@ -594,12 +672,12 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             $allowed = [$refusal];
         }
         $this->expectStatus('update', $status, $allowed, $line, $text, $refusal !== null ? ['partition_id names another partition'] : $eval['reasons']);
-        $outcomes = ["update {$status}", ...$this->crossOutcome($m, $id, $partition, $status)];
+        $outcomes = ["update {$status}", ...$this->crossOutcome($m, $id, $partition, $status), ...self::takenOutcome($status, $eval['reasons'])];
         if ($status === 200 && $rec !== null) {
             $after = $rec;
             $after['fields'] = $eval['values'];
             $after['updated_by'] = $this->actors[$actor]['id'];
-            $item = $json['result'][$this->spec->itemKey] ?? null;
+            $item = $this->itemOf($json, 'update');
             if (! is_array($item)) {
                 throw new CrudMismatch('update:shape', 'no result.'.$this->spec->itemKey.': '.substr($text, 0, 600), $line);
             }
@@ -619,9 +697,10 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     private function opDelete(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
     {
         [$id, $label] = $this->resolveTarget($cmd['target'], $m);
-        $expected = $m->writeStatus($actor, $partition, $id);
-        [$status, , $text] = $this->send($actor, $header, 'DELETE', $this->spec->basePath.'/'.$id);
-        $line = "{$who} DELETE /{$this->spec->basePath}/{$label} -> {$status}";
+        $expected = $this->gateRefusal($m, $actor, $partition, 'delete') ?? $m->writeStatus($actor, $partition, $id);
+        [$method, $path] = $this->spec->deleteRoute !== null ? ($this->spec->deleteRoute)($id) : ['DELETE', $this->spec->basePath.'/'.$id];
+        [$status, , $text] = $this->send($actor, $header, $method, $path);
+        $line = "{$who} {$method} /".str_replace($id, $label, $path)." -> {$status}";
         $this->expectStatus('delete', $status, [$expected], $line, $text, []);
         if ($status === 200) {
             $m->records[$id]['deleted'] = true;
@@ -676,10 +755,11 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $this->expectStatus('list', $status, [$expectedIds === null ? 422 : 200], $line, $text, []);
         $outcomes = ["list {$status}"];
         if ($status === 200) {
-            $items = $json['result'][$this->spec->listKey] ?? null;
+            [$items, $total] = $this->spec->listFrom !== null ? ($this->spec->listFrom)($json)
+                : [$json['result'][$this->spec->listKey] ?? null, $json['result']['pagination']['total'] ?? null];
             $this->checkItems('list', $items, (array) $expectedIds, $m, $line, $text);
-            if (($json['result']['pagination']['total'] ?? null) !== count((array) $expectedIds)) {
-                throw new CrudMismatch('list:total', 'pagination.total is '.json_encode($json['result']['pagination']['total'] ?? null).', expected '.count((array) $expectedIds), $line);
+            if ($total !== count((array) $expectedIds)) {
+                throw new CrudMismatch('list:total', 'the total is '.json_encode($total).', expected '.count((array) $expectedIds), $line);
             }
             if ($expectedIds !== []) {
                 $outcomes[] = 'list hit';
@@ -710,7 +790,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 if ($want) {
                     $ids = array_values(array_filter($ids, fn ($id) => ($m->records[$id]['fields']['source_plugin'] ?? null) === null));
                 }
-            } elseif ($key !== 'zz_not_a_column' && ! $this->spec->field($key)->hidden) {
+            } elseif ($key !== 'zz_not_a_column' && ! $this->spec->field((string) $key)->hidden) {
                 $ids = array_values(array_filter($ids, fn ($id) => $m->records[$id]['fields'][$key] === $value));
             }
         }
@@ -740,10 +820,29 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
 
             return [$line, ["search {$status}"]];
         }
-        $expectedIds = array_values(array_filter($m->visible($actor, $partition), fn ($id) => $m->matches($id, $trimmed)));
-        $this->expectStatus('search', $status, [200], $line, $text, []);
-        $this->checkItems('search', $json['result'][$this->spec->searchKey ?? $this->spec->listKey] ?? null, $expectedIds, $m, $line, $text);
-        $hits = array_values(array_filter($m->order, fn ($id) => ! $m->records[$id]['deleted'] && $m->matches($id, $trimmed)));
+        $short = mb_strlen($trimmed) < $this->spec->searchMinLength; // finds nothing (a module's own minimum)
+        $expectedIds = $short ? [] : array_values(array_filter($m->visible($actor, $partition), fn ($id) => $m->matches($id, $trimmed)));
+        $this->expectStatus('search', $status, [200], $line, $text, $short ? ['shorter than '.$this->spec->searchMinLength] : []);
+        $searchFrom = $this->spec->searchFrom ?? $this->spec->listFrom;
+        [$items, $total] = $searchFrom !== null ? $searchFrom($json)
+            : [$json['result'][$this->spec->searchKey ?? $this->spec->listKey] ?? null, $json['result']['pagination']['total'] ?? null];
+        $limit = $this->spec->searchLimit;
+        if ($limit !== null && count($expectedIds) > $limit) {
+            // capped, in no stated order: exactly $limit of the expected records
+            $got = is_array($items) ? array_map(fn ($i) => is_array($i) ? (string) ($i['record_id'] ?? '?') : '?', $items) : null;
+            if ($got === null || count($got) !== $limit || array_diff($got, $expectedIds) !== [] || count(array_unique($got)) !== $limit) {
+                throw new CrudMismatch('search:ids', 'expected '.$limit.' of the '.count($expectedIds).' matching records, got '.json_encode($got), $line);
+            }
+            foreach ($items as $item) {
+                $this->checkItem('search', $item, (string) $item['record_id'], $m->records[(string) $item['record_id']], $line);
+            }
+        } else {
+            $this->checkItems('search', $items, $expectedIds, $m, $line, $text);
+        }
+        if ($limit === null && $total !== null && $total !== count($expectedIds)) {
+            throw new CrudMismatch('search:total', 'the total is '.json_encode($total).', expected '.count($expectedIds), $line);
+        }
+        $hits = $short ? [] : array_values(array_filter($m->order, fn ($id) => ! $m->records[$id]['deleted'] && $m->matches($id, $trimmed)));
 
         return [$line, ['search 200', $expectedIds !== [] ? 'search hit' : ($hits !== [] ? 'search miss' : 'search none')]];
     }
@@ -806,7 +905,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         }
         $this->expectStatus('export', $status, [200], $line, $text, []);
         $expectedIds = $m->visible($actor, $partition);
-        $data = $json['result']['export']['data'] ?? null;
+        $data = $this->spec->exportFrom !== null ? ($this->spec->exportFrom)($json, $text, $format) : ($json['result']['export']['data'] ?? null);
         if ($format === 'json') {
             $this->checkItems('export', $data, $expectedIds, $m, $line, $text);
         } else {
@@ -919,8 +1018,56 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $slot = array_search($id, $m->order, true);
         $owner = array_search($rec['owner'], array_map(fn ($a) => $a['id'], $this->actors), true);
 
-        return "#{$slot} ({$owner}'s, ".($rec['partition'] === self::PA ? 'A' : 'B').', '.($rec['fields'][$this->spec->privacyField] ? 'public' : 'private')
+        return "#{$slot} ({$owner}'s, ".($rec['partition'] === self::PA ? 'A' : 'B')
+            .($this->spec->privacyField !== null ? ', '.($rec['fields'][$this->spec->privacyField] ? 'public' : 'private') : '')
             .($rec['deleted'] ? ', deleted' : '').')';
+    }
+
+    /**
+     * The new record's fields with each server-assigned value (CrudField::$assigned) taken from the
+     * create's answer, once its judge accepts it (and, for a unique field, no other record of the
+     * partition has it).
+     *
+     * @param  array<string, mixed>  $fields
+     * @param  array<string, mixed>  $item
+     * @return array<string, mixed>
+     */
+    private function fillAssigned(array $fields, array $item, CrudReference $m, string $partition, string $line): array
+    {
+        foreach ($this->spec->fields as $f) {
+            if (($fields[$f->name] ?? null) !== CrudReference::ASSIGNED) {
+                continue;
+            }
+            $value = $item[$f->name] ?? null;
+            $why = $f->assigned !== null ? ($f->assigned)($value, $m, $partition) : 'no judge';
+            if ($why === null && $f->uniqueInPartition && $m->taken($f, $value, $partition, (string) ($item['record_id'] ?? ''))) {
+                $why = 'another record of the partition has it';
+            }
+            if ($why !== null) {
+                throw new CrudMismatch('create:assigned', "the server assigned {$f->name} ".self::short($value).": {$why}", $line);
+            }
+            $fields[$f->name] = $value;
+        }
+
+        return $fields;
+    }
+
+    /**
+     * 'unique taken' when a write was refused only because a unique value is taken in the partition.
+     *
+     * @param  list<string>  $reasons
+     * @return list<string>
+     */
+    private static function takenOutcome(int $status, array $reasons): array
+    {
+        return $status === 422 && $reasons !== [] && array_filter($reasons, fn (string $r) => ! str_ends_with($r, 'taken in the partition')) === []
+            ? ['unique taken'] : [];
+    }
+
+    /** The record in a create / show / update answer (CrudSpec::$itemFrom; default result.<itemKey>). */
+    private function itemOf(array $json, string $op): mixed
+    {
+        return $this->spec->itemFrom !== null ? ($this->spec->itemFrom)($json, $op) : ($json['result'][$this->spec->itemKey] ?? null);
     }
 
     /** The whole table against the model: no row more or less, every column the model knows. */

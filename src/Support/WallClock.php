@@ -29,14 +29,26 @@ final class WallClock
     /**
      * The instant a wall clock ('Y-m-d H:i:s'; 'H:i' and 'G:i' times are read too) in $zone names,
      * by RFC 5545 section 3.3.5, as a DateTimeImmutable in $zone:
-     *  - one the zone skips (a DST gap) is read with the offset before the gap, as PHP reads it:
-     *    later by the gap's length (Chicago 2026-03-08 02:30 is 03:30 CDT);
-     *  - one the zone shows twice (the repeated hour) is the first time it is shown, the
-     *    daylight-saving one (Chicago 2026-11-01 01:30 is 06:30Z). PHP's parser gives the second
+     *  - one the zone skips (a DST gap) is read with the offset before the gap: later by the
+     *    gap's length (Chicago 2026-03-08 02:30 is 03:30 CDT). PHP's parser reads it so in every
+     *    gap of 1970-2037 but one: the second hour of America/Indiana/Winamac's two-hour gap of
+     *    2007-03-11 at the offset after it (03:59:59 is 07:59:59Z, before the change); so a wall
+     *    clock that neither reading below shows is taken at the offset of a day before (09:59:59Z);
+     *  - one the zone shows twice (the repeated hour) is the first time it is shown, after a DST
+     *    fall-back the daylight-saving one (Chicago 2026-11-01 01:30 is 06:30Z), after any other
+     *    change the one before it (Africa/Tripoli 1996-09-29 23:00 is 21:00Z, +02:00; Europe/Dublin
+     *    1986-10-26 01:48 is 00:48Z, IST, +01:00). PHP's parser gives the second
      *    for zones east of UTC (Europe/Berlin 2026-10-25 02:30 is 01:30Z, +01:00, to it), so the
      *    wall clock is also read at the offset of a day before (the one in force before the
      *    change: a zone's changes are months apart), and that reading is taken when the zone
      *    shows the wall clock then, earlier.
+     * The instants are built from their timestamps ('@'.$ts, then setTimezone()), never with
+     * setTimestamp() on a date-time in the zone: PHP 8.3 then settles a repeated wall clock as a
+     * DST fall-back (isdst 1 to 0) would, and where the change is not one it returns the second
+     * time even when asked for the first: a change between two standard offsets (Africa/Tripoli
+     * 1996-09-29 23:00, +02 to +01: setTimestamp(21:00Z) gives 22:00Z) or a negative DST
+     * (Europe/Dublin, whose winter GMT is the isdst one: setTimestamp(1986-10-26 00:48Z) gives
+     * 01:48Z). instant() gave the second time there (coverage/events.md EVT-05).
      * Not getTransitions(): it returns false for an offset zone ('+05:30'), which its stub does
      * not say.
      *
@@ -50,10 +62,14 @@ final class WallClock
         $asUtc = new \DateTimeImmutable($wall, new \DateTimeZone('UTC'));
         $wall = $asUtc->format('Y-m-d H:i:s');
         $read = new \DateTimeImmutable($wall, $tz);
-        $before = $tz->getOffset($read->setTimestamp($read->getTimestamp() - 86400));
-        $earlier = $read->setTimestamp($asUtc->getTimestamp() - $before);
+        $before = $tz->getOffset(new \DateTimeImmutable('@'.($read->getTimestamp() - 86400)));
+        $earlier = (new \DateTimeImmutable('@'.($asUtc->getTimestamp() - $before)))->setTimezone($tz);
+        if ($earlier->format('Y-m-d H:i:s') === $wall) {
+            return $earlier < $read ? $earlier : $read;
+        }
 
-        return $earlier < $read && $earlier->format('Y-m-d H:i:s') === $wall ? $earlier : $read;
+        // shown once: PHP's reading; skipped (neither shows it): at the offset before the gap
+        return $read->format('Y-m-d H:i:s') === $wall ? $read : $earlier;
     }
 
     /**

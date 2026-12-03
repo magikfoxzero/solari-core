@@ -169,7 +169,10 @@ trait RelationshipControllerTrait
      * response, or null when every id is valid. Without this any target_type string was stored
      * (loading it then threw `Class "x" not found`, so every later listing for the record was a
      * 500) and any target_id was accepted, including another tenant's record and another user's
-     * private one.
+     * private one. The partition holds for a system user too: an edge joins two records of one
+     * partition (the row has one partition_id, the entity's). A system user's targets were looked
+     * up in every partition, so a system user linked records of two tenants, and each tenant's
+     * listing then showed a row naming the other's record (CORE-REL, 2026-12-02).
      *
      * @param  list<string>  $targetIds  validated ids (the actions' 'string|max:36' rules)
      * @param  \Illuminate\Database\Eloquent\Model  $entity
@@ -190,7 +193,7 @@ trait RelationshipControllerTrait
         $columns = $target->getConnection()->getSchemaBuilder()->getColumnListing($target->getTable());
         $ids = array_values(array_unique($targetIds));
         $query = $targetClass::withoutGlobalScopes()->whereIn($target->getKeyName(), $ids);
-        if (! $user->isSystemUser() && in_array('partition_id', $columns, true)) {
+        if (in_array('partition_id', $columns, true)) {
             $query->where('partition_id', $entity->getAttribute('partition_id'));
         }
         if (in_array('deleted', $columns, true)) {

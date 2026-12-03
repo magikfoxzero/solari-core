@@ -171,28 +171,31 @@ trait HasUnifiedRelationships
         // Check if duplicates are allowed (only when typeDef exists and explicitly allows them)
         $allowDuplicates = $typeDef && $typeDef->allowsDuplicates();
 
+        // The row a new link writes: the same columns whether it is created or revived
+        $row = [
+            'source_type' => $sourceType,
+            'source_id' => $sourceId,
+            'target_type' => $targetType,
+            'target_id' => $targetId,
+            'relationship_type' => $relationshipType,
+            'relationship_subtype' => $options['relationship_subtype'] ?? null,
+            'metadata' => $metadata,
+            'priority' => $options['priority'] ?? 0,
+            'is_primary' => $options['is_primary'] ?? false,
+            'partition_id' => $partitionId,
+            'created_by' => $createdBy,
+        ];
+
         if ($allowDuplicates) {
-            // Duplicates allowed - create new relationship
-            $relationship = EntityRelationship::create([
-                'source_type' => $sourceType,
-                'source_id' => $sourceId,
-                'target_type' => $targetType,
-                'target_id' => $targetId,
-                'relationship_type' => $relationshipType,
-                'relationship_subtype' => $options['relationship_subtype'] ?? null,
-                'metadata' => $metadata,
-                'priority' => $options['priority'] ?? 0,
-                'is_primary' => $options['is_primary'] ?? false,
-                'partition_id' => $partitionId,
-                'created_by' => $createdBy,
-            ]);
+            // Duplicates allowed - a new relationship (or the deleted one of the same key revived)
+            $relationship = \Illuminate\Support\Facades\DB::transaction(fn () => $this->createOrReviveRelationship($row));
         } else {
             // BIDIRECTIONAL: Check for existing relationship in EITHER direction atomically
             // This ensures we have only ONE record for a bidirectional relationship
             // Use DB transaction with locking to prevent race conditions (LOGIC-MED-004)
             $relationship = \Illuminate\Support\Facades\DB::transaction(function () use (
                 $partitionId, $relationshipType, $sourceType, $sourceId, $targetType, $targetId,
-                $options, $metadata, $createdBy
+                $options, $metadata, $createdBy, $row
             ) {
                 // Check forward direction first with lock
                 $existingRelationship = EntityRelationship::where('partition_id', $partitionId)
@@ -231,19 +234,7 @@ trait HasUnifiedRelationships
                         ?? throw new \LogicException("Relationship {$existingRelationship->record_id} vanished under its row lock");
                 } else {
                     // Create new relationship (single record, no inverse needed)
-                    return EntityRelationship::create([
-                        'source_type' => $sourceType,
-                        'source_id' => $sourceId,
-                        'target_type' => $targetType,
-                        'target_id' => $targetId,
-                        'relationship_type' => $relationshipType,
-                        'relationship_subtype' => $options['relationship_subtype'] ?? null,
-                        'metadata' => $metadata,
-                        'priority' => $options['priority'] ?? 0,
-                        'is_primary' => $options['is_primary'] ?? false,
-                        'partition_id' => $partitionId,
-                        'created_by' => $createdBy,
-                    ]);
+                    return $this->createOrReviveRelationship($row);
                 }
             });
         }
@@ -252,6 +243,44 @@ trait HasUnifiedRelationships
         // with a single record. The option is kept for backwards compatibility but has no effect.
 
         return $relationship;
+    }
+
+    /**
+     * A new relationship row, or the soft-deleted row of the same key brought back as that new
+     * row. idx_unique_relationship (source type and id, target type and id, relationship_type,
+     * partition_id) covers deleted rows too, while the lookups before this see live rows only:
+     * linking two records again after their link was removed (DELETE .../relationships/{id}, a
+     * sync, detachTag(), or a deletion of one of them) wrote a second row with the same key, an
+     * integrity-constraint violation answered 500 (CORE-REL, 2026-12-02). The revived row is what
+     * create() would write: this request's subtype, metadata, priority, primary flag and creator,
+     * created now, updated by no one.
+     *
+     * Runs inside the caller's transaction (the deleted row is locked).
+     *
+     * @param  array<string, mixed>  $row  the columns create() would write
+     */
+    private function createOrReviveRelationship(array $row): EntityRelationship
+    {
+        $deleted = EntityRelationship::withoutGlobalScope('notDeleted')
+            ->where('deleted', true)
+            ->where('source_type', $row['source_type'])
+            ->where('source_id', $row['source_id'])
+            ->where('target_type', $row['target_type'])
+            ->where('target_id', $row['target_id'])
+            ->where('relationship_type', $row['relationship_type'])
+            ->where('partition_id', $row['partition_id'])
+            ->lockForUpdate()
+            ->first();
+
+        if ($deleted === null) {
+            return EntityRelationship::create($row);
+        }
+
+        $deleted->forceFill($row + ['deleted' => false, 'updated_by' => null]);
+        $deleted->setCreatedAt($deleted->freshTimestamp());
+        $deleted->save();
+
+        return $deleted;
     }
 
     /**

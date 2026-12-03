@@ -105,6 +105,34 @@ final class CrudField
      */
     public string $noNonScalar = '';
 
+    /**
+     * Why null (and a blank) is not generated for this field ('' : it is): a pinned, reported
+     * defect (a NOT NULL column whose null is a 500) that would fail every run until its owner
+     * fixes it; its own failing test names it (CRUD-2).
+     */
+    public string $noNull = '';
+
+    /**
+     * Why values longer than this are not generated as valid ones (null: none): a pinned, reported
+     * disagreement of the rule layers (the request takes more than the model's validations), with
+     * its own failing test. Over-limit values are still generated as refusals of the larger rule.
+     */
+    public ?int $pinnedMax = null;
+
+    /**
+     * Why a value over the maximum is not generated ('' : it is): a pinned, reported column overflow
+     * (no length rule, so the database's error, a 500 on MySQL), with its own failing test.
+     */
+    public string $noOverMax = '';
+
+    /**
+     * A value the server assigns on create when the request leaves the field out or sends null (an
+     * invoice number): fn (mixed $value, CrudReference $m, string $partition): ?string, why the
+     * assigned value is wrong (null: acceptable). The model takes the value the create answers
+     * with, after this check (a generated value is not predicted, only judged).
+     */
+    public ?\Closure $assigned = null;
+
     /** Why the field's spec is what it is, when the rule and the column disagree (printed on failures). */
     public string $note = '';
 
@@ -229,6 +257,37 @@ final class CrudField
         return $this;
     }
 
+    public function noNull(string $why): self
+    {
+        $this->noNull = $why;
+
+        return $this;
+    }
+
+    public function noOverMax(string $why): self
+    {
+        $this->noOverMax = $why;
+
+        return $this;
+    }
+
+    /** Assigned by the server on create when absent or null ($assigned). */
+    public function assignedBy(\Closure $judge): self
+    {
+        $this->assigned = $judge;
+
+        return $this;
+    }
+
+    /** A STRING whose valid values stay within $max characters (a pinned rule-layer disagreement, $why). */
+    public function pinMax(int $max, string $why): self
+    {
+        $this->pinnedMax = $max;
+        $this->note = $why;
+
+        return $this;
+    }
+
     /** Required on create; null refused on create and update. */
     public function required(): self
     {
@@ -344,7 +403,9 @@ final class CrudField
         $roll = $r->int(0, 99);
         $nulls = $op === 'update' ? 20 : 8;
         if ($roll < $nulls) {
-            return $r->pick([[null, ['null']], [null, ['null']], ['', ['null']], ["  \t ", ['null']]]);
+            $null = $r->pick([[null, ['null']], [null, ['null']], ['', ['null']], ["  \t ", ['null']]]);
+
+            return $this->noNull === '' ? $null : $this->valid($r); // (pinned: CrudField::$noNull)
         }
         if ($roll < $nulls + 10) {
             return $this->invalid($r);
@@ -362,7 +423,7 @@ final class CrudField
     {
         switch ($this->kind) {
             case self::STRING:
-                $max = (int) $this->max;
+                $max = (int) ($this->pinnedMax ?? $this->max);
                 if ($edge) {
                     // exactly the maximum, counted in characters (multi-byte ones too)
                     $unit = $this->asciiOnly ? 'k' : $r->pick(['k', 'Ω', '語']);
@@ -479,8 +540,11 @@ final class CrudField
         };
         // a length limit is the refusal most often missed (a rule shorter than the column, or none):
         // over-max values are half of a string's or URL's invalid ones
-        if (in_array($this->kind, [self::STRING, self::URL], true) && $r->chance(0.5)) {
+        if (in_array($this->kind, [self::STRING, self::URL], true) && $r->chance(0.5) && $this->noOverMax === '') {
             return [$choices[$this->kind === self::URL ? 3 : 0][0], ['bad', $choices[$this->kind === self::URL ? 3 : 0][1]]];
+        }
+        if ($this->noOverMax !== '') { // (pinned: CrudField::$noOverMax) the other refusals only
+            $choices = array_values(array_filter($choices, fn (array $c) => ! str_contains($c[1], 'over max') && ! str_contains($c[1], 'above the maximum')));
         }
         [$value, $reason] = $r->pick([...$choices, ...($this->noNonScalar === '' ? $common : [])]);
 
@@ -523,16 +587,17 @@ final class CrudField
         return $out === '' ? mb_substr($parts[0], 0, max(1, $max)) : $out;
     }
 
-    /** A long text (300 to 3000 characters). */
+    /** A long text (300 to 3000 characters; at most $pinnedMax). */
     private function longText(CrudRandom $r): string
     {
-        $target = $r->int(300, 3000);
+        $target = min($r->int(300, 3000), $this->pinnedMax ?? PHP_INT_MAX);
         $out = $r->pick(self::PLAIN_WORDS);
         while (mb_strlen($out) < $target) {
             $out .= ($r->chance(0.1) ? "\n" : ' ').$r->pick(self::WORDS);
         }
 
-        return $out;
+        // within a pinned maximum (the last word may run past it; no blank left at the end to trim)
+        return $this->pinnedMax === null ? $out : rtrim(mb_substr($out, 0, $target));
     }
 
     // ---------------------------------------------------------------- comparison

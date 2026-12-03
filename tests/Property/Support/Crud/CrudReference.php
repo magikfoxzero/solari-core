@@ -16,6 +16,9 @@ namespace NewSolari\Core\Tests\Property\Support\Crud;
  */
 final class CrudReference
 {
+    /** A value the server assigns on create (CrudField::$assigned), filled in from its answer. */
+    public const ASSIGNED = "\0assigned";
+
     /**
      * @var array<string, array{partition: string, owner: string, updated_by: string, fields: array<string, mixed>, deleted: bool, deleted_by: ?string}>
      */
@@ -49,6 +52,12 @@ final class CrudReference
         return $a['system'] || in_array($partition, $a['admin_of'], true);
     }
 
+    /** Whether $actor holds the module's $action permission (CrudSpec::$withheld). */
+    public function holds(string $actor, string $action): bool
+    {
+        return ! in_array($action, $this->spec->withheld[$actor] ?? [], true);
+    }
+
     /** Listed / searched / exported / shown to $actor working in $partition. */
     public function canRead(string $actor, string $partition, string $id): bool
     {
@@ -56,10 +65,13 @@ final class CrudReference
         if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition) {
             return false;
         }
+        if ($this->spec->readRule !== null) {
+            return (bool) ($this->spec->readRule)($this, $actor, $partition, $rec);
+        }
 
         return $this->isAdmin($actor, $partition)
             || $rec['owner'] === $this->actors[$actor]['id']
-            || $rec['fields'][$this->spec->privacyField] === true;
+            || ($this->spec->privacyField !== null && $rec['fields'][$this->spec->privacyField] === true);
     }
 
     /** GET by id: 404 (no live record in the working partition), 403 or 200. */
@@ -70,7 +82,7 @@ final class CrudReference
             return 404;
         }
 
-        return $this->canRead($actor, $partition, $id) ? 200 : $this->spec->forbiddenStatus;
+        return $this->canRead($actor, $partition, $id) ? 200 : ($this->spec->forbiddenReadStatus ?? $this->spec->forbiddenStatus);
     }
 
     /** PUT / DELETE by id before the body is judged: 404, 403 or 200 (owner, admin, system user). */
@@ -80,8 +92,11 @@ final class CrudReference
         if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition) {
             return 404;
         }
+        $may = $this->spec->writeRule !== null
+            ? (bool) ($this->spec->writeRule)($this, $actor, $partition, $rec)
+            : $this->isAdmin($actor, $partition) || $rec['owner'] === $this->actors[$actor]['id'];
 
-        return $this->isAdmin($actor, $partition) || $rec['owner'] === $this->actors[$actor]['id'] ? 200 : $this->spec->forbiddenStatus;
+        return $may ? 200 : $this->spec->forbiddenStatus;
     }
 
     /** @return list<string> ids $actor lists in $partition, in creation order */
@@ -115,7 +130,12 @@ final class CrudReference
                     if ($f->requiredOnCreate) {
                         $reasons[] = "{$f->name} is required";
                     }
-                    $values[$f->name] = $f->default;
+                    $values[$f->name] = $f->assigned !== null ? self::ASSIGNED : $f->default;
+
+                    continue;
+                }
+                if ($f->assigned !== null && $outcomes[$f->name][0] === 'null') {
+                    $values[$f->name] = self::ASSIGNED; // the server's, as when it is left out
 
                     continue;
                 }
@@ -144,6 +164,9 @@ final class CrudReference
             }
         }
         $fieldLevel = $reasons !== [];
+        if (! $fieldLevel && $this->spec->derive !== null && ($op === 'create' || $current !== null)) {
+            $values = ($this->spec->derive)($values, $op, $current, $sent);
+        }
         if (! $fieldLevel && $this->spec->rule !== null) {
             $why = ($this->spec->rule)($values, $sent, $op, $current);
             if (is_string($why)) {
@@ -152,7 +175,8 @@ final class CrudReference
         }
         if ($reasons === []) {
             foreach ($this->spec->fields as $f) {
-                if ($f->uniqueInPartition && ($values[$f->name] ?? null) !== null && $this->taken($f, $values[$f->name], $partition, $selfId)) {
+                if ($f->uniqueInPartition && ($values[$f->name] ?? null) !== null && $values[$f->name] !== self::ASSIGNED
+                    && $this->taken($f, $values[$f->name], $partition, $selfId)) {
                     $reasons[] = "{$f->name}: taken in the partition";
                 }
             }
@@ -162,7 +186,7 @@ final class CrudReference
     }
 
     /** Another record of the partition (deleted ones too) has this value (MySQL: case-insensitive). */
-    private function taken(CrudField $f, mixed $value, string $partition, ?string $selfId): bool
+    public function taken(CrudField $f, mixed $value, string $partition, ?string $selfId): bool
     {
         foreach ($this->records as $id => $rec) {
             if ($id === $selfId || $rec['partition'] !== $partition) {
