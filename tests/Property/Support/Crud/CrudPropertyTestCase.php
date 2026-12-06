@@ -107,6 +107,11 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     /** @var array<string, int> outcome counts ("update 422") over the run */
     private array $reached = [];
 
+    /** The actor and the model of the step that runs (CrudSpec::$view, $itemCheck). */
+    private string $viewer = '';
+
+    private ?CrudReference $current = null;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -252,6 +257,12 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             $partition = $this->base->workingPartition($actor, $header);
             $eval = $this->base->evaluate('create', $outcomes, null, $partition, null);
             $this->assertTrue($eval['ok'], 'the spec\'s seed body is not valid by its own rules: '.implode('; ', $eval['reasons']));
+            $plan = null;
+            if ($this->spec->bodyExtra !== null) {
+                [$extra, $why, $plan] = ($this->spec->bodyExtra)(null, $this->base, $actor, $partition, 'create');
+                $this->assertSame([], $why, "the spec's seed keys for {$actor} are refused by its own rules");
+                $body = $extra + $body;
+            }
             [$status, $json, $text] = $this->send($actor, $header, 'POST', $this->spec->basePath, $body);
             $item = $this->itemOf($json, 'create');
             $this->assertSame(201, $status, "seed create as {$actor} answered {$status}: ".substr($text, 0, 800));
@@ -263,7 +274,11 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 'fields' => $this->fillAssigned($eval['values'], $item, $this->base, $partition, "seed {$i}"), 'deleted' => false, 'deleted_by' => null,
             ];
             $this->base->order[] = $id;
+            if ($this->spec->created !== null) {
+                $this->base->records[$id] = ($this->spec->created)($this->base, $actor, $this->base->records[$id], $plan);
+            }
         }
+        $this->base->outcomes = [];
     }
 
     // ================================================================ the property
@@ -293,6 +308,9 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 return false;
             }
             $op = array_key_exists($o, $needs) ? $needs[$o] : explode(' ', $o)[0];
+            if ($op !== null && ! in_array($op, CrudSpec::OPERATIONS, true)) {
+                return true; // a spec's own outcome (an action's, a view's, a hook's): its caller asked for it
+            }
             if ($o === 'cross-partition 404') {
                 return $this->spec->offers('show') || $this->spec->offers('update') || $this->spec->offers('delete');
             }
@@ -305,6 +323,17 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         // a unique field's refusal must be reached too (CRUD-2: decodeBody() copies taken values)
         if (array_filter($this->spec->fields, fn (CrudField $f) => $f->uniqueInPartition) !== [] && ! in_array('unique taken', $this->spec->unreachable, true)) {
             $mustReach[] = 'unique taken';
+        }
+        // the spec's fixed sequences first (CrudSpec::$fixedSequences)
+        foreach ($this->spec->fixedSequences as $j => $commands) {
+            foreach ($commands as $c) {
+                $this->reached['steps '.$c['op']] = ($this->reached['steps '.$c['op']] ?? 0) + 1;
+            }
+            $result = $this->runCase($commands, true);
+            $steps += count($commands);
+            if ($result['failure'] !== null) {
+                $this->fail("(the spec's fixed sequence {$j}) ".$this->report($seed, 0, -1 - $j, $commands, $result));
+            }
         }
         // at least $count sequences; then on (up to 4x) while a required outcome is still unreached,
         // so a seed that happens to miss a rare outcome (a member reading another's private record)
@@ -370,6 +399,10 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         foreach (['create' => 23, 'show' => 11, 'update' => 24, 'delete' => 9, 'restore' => 6, 'list' => 10, 'search' => 11, 'export' => 6] as $op => $w) {
             $weights[$op] = $this->spec->offers($op) && ($op !== 'restore' || $this->spec->offers('delete')) ? $w : 0;
         }
+        // a spec's own routes and lists (CrudSpec::$actions, $views; weight 0, last, without them:
+        // every other spec decodes the same sequences)
+        $weights['action'] = $this->spec->actions !== [] ? 10 : 0;
+        $weights['view'] = $this->spec->views !== [] ? 8 : 0;
         for ($k = 0; $k < $length; $k++) {
             $first = $k === 0 && $r->chance(0.6); // (drawn for every module: the same seeds decode alike)
             $op = $first && $this->spec->offers('create') ? 'create' : $r->weighted($weights);
@@ -399,6 +432,16 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 if ($op === 'update') {
                     $cmd['target'] = $target;
                 }
+                if ($this->spec->bodyExtra !== null) { // (drawn only for such a spec: the others decode alike)
+                    $cmd['extraSeed'] = $r->seed();
+                }
+                break;
+            case 'action':
+                $cmd['action'] = $r->pick(array_keys($this->spec->actions));
+                $cmd['target'] = $target;
+                break;
+            case 'view':
+                $cmd['view'] = $r->pick(array_keys($this->spec->views));
                 break;
             case 'show':
             case 'delete':
@@ -552,6 +595,9 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     private function execute(array $cmd, CrudReference $m): array
     {
         $op = $cmd['op'];
+        $this->viewer = $this->actors[$cmd['actor']]['id'];
+        $this->current = $m;
+        $m->outcomes = [];
         if ($op === 'restore') {
             return $this->opRestore($cmd, $m);
         }
@@ -571,7 +617,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $partition = $m->workingPartition($actor, $header);
         $who = $actor.($header !== null ? '@'.($header === self::PA ? 'A' : 'B') : '');
 
-        return match ($op) {
+        [$line, $outcomes] = match ($op) {
             'create' => $this->opCreate($cmd, $m, $actor, $header, $partition, $who),
             'show' => $this->opShow($cmd, $m, $actor, $header, $partition, $who),
             'update' => $this->opUpdate($cmd, $m, $actor, $header, $partition, $who),
@@ -579,7 +625,80 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             'list' => $this->opListRecords($cmd, $m, $actor, $header, $partition, $who),
             'search' => $this->opSearch($cmd, $m, $actor, $header, $partition, $who),
             'export' => $this->opExport($cmd, $m, $actor, $header, $partition, $who),
+            'action' => $this->opAction($cmd, $m, $actor, $header, $partition, $who),
+            'view' => $this->opView($cmd, $m, $actor, $header, $partition, $who),
         };
+
+        return [$line, [...$outcomes, ...$m->outcomes]]; // and what the spec's hooks reached
+    }
+
+    /**
+     * One of the spec's own routes on a record (CrudSpec::$actions): the status its rule gives,
+     * then what a 200 does to the model.
+     *
+     * @return array{0: string, 1: list<string>}
+     */
+    private function opAction(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        [$id, $label] = $this->resolveTarget($cmd['target'], $m);
+        [$method, $suffix, $rule, $apply] = $this->spec->actions[$cmd['action']];
+        $expected = $rule($m, $actor, $partition, $id);
+        [$status, , $text] = $this->send($actor, $header, $method, $this->spec->basePath.'/'.$id.$suffix);
+        $line = "{$who} {$method} /{$this->spec->basePath}/{$label}{$suffix} -> {$status}";
+        $this->expectStatus($cmd['action'], $status, [$expected], $line, $text, []);
+        if ($status === 200) {
+            $apply($m, $actor, $id);
+        }
+
+        return [$line, ["{$cmd['action']} {$status}", ...$this->crossOutcome($m, $id, $partition, $status)]];
+    }
+
+    /**
+     * One of the spec's own lists (CrudSpec::$views): exactly the ids its rule gives, each record
+     * as the caller sees it there.
+     *
+     * @return array{0: string, 1: list<string>}
+     */
+    private function opView(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        [$path, $rule] = $this->spec->views[$cmd['view']];
+        [$status, $json, $text] = $this->send($actor, $header, 'GET', $this->spec->basePath.$path.'?per_page=100');
+        $line = "{$who} GET /{$this->spec->basePath}{$path} -> {$status}";
+        $this->expectStatus("view {$cmd['view']}", $status, [200], $line, $text, []);
+        $expectedIds = $rule($m, $actor, $partition);
+        [$items, $total] = $this->spec->listFrom !== null ? ($this->spec->listFrom)($json)
+            : [$json['result'][$this->spec->listKey] ?? null, $json['result']['pagination']['total'] ?? null];
+        $this->checkItems("view:{$cmd['view']}", $items, $expectedIds, $m, $line, $text);
+        if ($total !== count($expectedIds)) {
+            throw new CrudMismatch("view:{$cmd['view']}:total", 'the total is '.json_encode($total).', expected '.count($expectedIds), $line);
+        }
+
+        return [$line, ["view {$cmd['view']} {$status}", ...($expectedIds !== [] ? ["view {$cmd['view']} hit"] : [])]];
+    }
+
+    /**
+     * CrudSpec::$bodyExtra for this step: its keys, its refusals added to the evaluation, its plan.
+     *
+     * @param  array<string, mixed>  $cmd
+     * @param  array{ok: bool, values: array<string, mixed>, reasons: list<string>, fieldLevel: bool}  $eval
+     * @return array{0: array{ok: bool, values: array<string, mixed>, reasons: list<string>, fieldLevel: bool}, 1: array<string, mixed>, 2: mixed}
+     */
+    private function withExtra(array $cmd, CrudReference $m, string $actor, string $partition, string $op, array $eval): array
+    {
+        if (($cmd['extra'] ?? null) instanceof \Closure) {
+            // a fixed sequence's own keys: fn (CrudReference $m): array{0: keys, 1: reasons, 2: plan}
+            [$keys, $why, $plan] = ($cmd['extra'])($m);
+        } elseif ($this->spec->bodyExtra === null || ! isset($cmd['extraSeed'])) {
+            return [$eval, [], null];
+        } else {
+            [$keys, $why, $plan] = ($this->spec->bodyExtra)(new CrudRandom((int) $cmd['extraSeed']), $m, $actor, $partition, $op);
+        }
+        if ($why !== []) {
+            $eval['ok'] = false;
+            $eval['reasons'] = [...$eval['reasons'], ...$why];
+        }
+
+        return [$eval, $keys, $plan];
     }
 
     /**
@@ -594,7 +713,8 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     private function opCreate(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
     {
         $eval = $m->evaluate('create', $cmd['outcomes'], null, $partition, null);
-        [$body, $injected] = $this->withInjection($cmd['body'], $cmd['inject'], $m, $partition);
+        [$eval, $extra, $plan] = $this->withExtra($cmd, $m, $actor, $partition, 'create', $eval);
+        [$body, $injected] = $this->withInjection($extra + $cmd['body'], $cmd['inject'], $m, $partition);
         [$status, $json, $text] = $this->send($actor, $header, 'POST', $this->spec->basePath, $body);
         $line = "{$who} POST /{$this->spec->basePath} ".self::short($body)." -> {$status}";
         $refusal = $this->partitionInputRefusal($actor, $header, $injected, $partition);
@@ -615,6 +735,9 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             $rec = ['partition' => $partition, 'owner' => $this->actors[$actor]['id'],
                 'updated_by' => $this->spec->updatedByOnCreate ? $this->actors[$actor]['id'] : null,
                 'fields' => $this->fillAssigned($eval['values'], $item, $m, $partition, $line), 'deleted' => false, 'deleted_by' => null];
+            if ($this->spec->created !== null) {
+                $rec = ($this->spec->created)($m, $actor, $rec, $plan);
+            }
             // Eloquent's create() returns the attributes it was given: a field the request did not
             // send and the plugin did not set (a column default) may be absent from this response;
             // the table comparison below checks what was stored
@@ -656,6 +779,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $rec = $m->records[$id] ?? null;
         $lookup = $this->gateRefusal($m, $actor, $partition, 'update') ?? $m->writeStatus($actor, $partition, $id);
         $eval = $m->evaluate('update', $cmd['outcomes'], $rec['fields'] ?? null, $rec['partition'] ?? $partition, $id);
+        [$eval, $extra] = $this->withExtra($cmd, $m, $actor, $partition, 'update', $eval);
         if ($lookup === 200) {
             $allowed = [$eval['ok'] ? 200 : 422];
         } else {
@@ -664,7 +788,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 $allowed[] = 422;
             }
         }
-        [$body, $injected] = $this->withInjection($cmd['body'], $cmd['inject'], $m, $partition);
+        [$body, $injected] = $this->withInjection($extra + $cmd['body'], $cmd['inject'], $m, $partition);
         [$status, $json, $text] = $this->send($actor, $header, 'PUT', $this->spec->basePath.'/'.$id, $body);
         $line = "{$who} PUT /{$this->spec->basePath}/{$label} ".self::short($body)." -> {$status}";
         $refusal = $this->partitionInputRefusal($actor, $header, $injected, $partition);
@@ -677,6 +801,15 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             $after = $rec;
             $after['fields'] = $eval['values'];
             $after['updated_by'] = $this->actors[$actor]['id'];
+            if ($this->spec->updated !== null) {
+                $sent = [];
+                foreach ($cmd['outcomes'] as $name => $o) {
+                    if ($this->spec->field((string) $name)->updatable) {
+                        $sent[$name] = $o[0] === 'ok' ? $o[1] : null;
+                    }
+                }
+                $after = ($this->spec->updated)($m, $actor, $rec, $eval['values'], $sent);
+            }
             $item = $this->itemOf($json, 'update');
             if (! is_array($item)) {
                 throw new CrudMismatch('update:shape', 'no result.'.$this->spec->itemKey.': '.substr($text, 0, 600), $line);
@@ -698,11 +831,16 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     {
         [$id, $label] = $this->resolveTarget($cmd['target'], $m);
         $expected = $this->gateRefusal($m, $actor, $partition, 'delete') ?? $m->writeStatus($actor, $partition, $id);
+        if ($expected === $this->spec->forbiddenStatus && $this->spec->forbiddenDeleteStatus !== null && isset($m->records[$id])) {
+            $expected = $this->spec->forbiddenDeleteStatus;
+        }
         [$method, $path] = $this->spec->deleteRoute !== null ? ($this->spec->deleteRoute)($id) : ['DELETE', $this->spec->basePath.'/'.$id];
         [$status, , $text] = $this->send($actor, $header, $method, $path);
         $line = "{$who} {$method} /".str_replace($id, $label, $path)." -> {$status}";
         $this->expectStatus('delete', $status, [$expected], $line, $text, []);
-        if ($status === 200) {
+        if ($status === 200 && $this->spec->deleted !== null) {
+            ($this->spec->deleted)($m, $actor, $id);
+        } elseif ($status === 200) {
             $m->records[$id]['deleted'] = true;
             $m->records[$id]['deleted_by'] = $this->actors[$actor]['id'];
         }
@@ -959,6 +1097,14 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         if (array_key_exists('created_by', $item) && $item['created_by'] !== $rec['owner']) {
             $diff[] = 'created_by '.json_encode($item['created_by']).' (expected '.$rec['owner'].')';
         }
+        // the fields as this caller sees them (CrudSpec::$view: a participant's own flags)
+        $fields = $this->spec->view !== null ? ($this->spec->view)($this->viewer, $rec, $op) : $rec['fields'];
+        if ($this->spec->itemCheck !== null && $this->current !== null) {
+            $why = ($this->spec->itemCheck)($this->current, $this->viewer, $rec, $item, $op);
+            if (is_string($why)) {
+                $diff[] = $why;
+            }
+        }
         foreach ($this->spec->fields as $f) {
             if ($f->hidden) {
                 if (array_key_exists($f->name, $item)) {
@@ -974,8 +1120,8 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 if (! in_array($f->name, $mayLack, true)) {
                     $diff[] = "{$f->name} missing";
                 }
-            } elseif (! $f->same($rec['fields'][$f->name], $item[$f->name])) {
-                $diff[] = "{$f->name} ".self::short($item[$f->name]).' (expected '.self::short($rec['fields'][$f->name]).')'.($f->note !== '' ? " [{$f->note}]" : '');
+            } elseif (! $f->same($fields[$f->name], $item[$f->name])) {
+                $diff[] = "{$f->name} ".self::short($item[$f->name]).' (expected '.self::short($fields[$f->name]).')'.($f->note !== '' ? " [{$f->note}]" : '');
             }
         }
         if ($diff !== []) {
@@ -1107,6 +1253,12 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             }
             if ($diff !== []) {
                 throw new CrudMismatch('db:row', 'table row '.$this->describe($m, $id).' '.$id.': '.implode('; ', $diff), '');
+            }
+        }
+        if ($this->spec->compareMore !== null) {
+            $why = ($this->spec->compareMore)($m);
+            if (is_string($why)) {
+                throw new CrudMismatch('db:more', $why, '');
             }
         }
     }

@@ -20,12 +20,18 @@ final class CrudReference
     public const ASSIGNED = "\0assigned";
 
     /**
-     * @var array<string, array{partition: string, owner: string, updated_by: string, fields: array<string, mixed>, deleted: bool, deleted_by: ?string}>
+     * extra: a module's own state of the record (CrudSpec::$created and the other hooks; private
+     * messages: the recipients' copies).
+     *
+     * @var array<string, array{partition: string, owner: string, updated_by: string, fields: array<string, mixed>, deleted: bool, deleted_by: ?string, extra?: mixed}>
      */
     public array $records = [];
 
     /** Record ids in creation order (the slots commands name). @var list<string> */
     public array $order = [];
+
+    /** Outcomes a spec's hook reached in the step that runs (the harness collects and clears them). @var list<string> */
+    public array $outcomes = [];
 
     /**
      * @param  array<string, array{id: string, home: string, system: bool, admin_of: list<string>}>  $actors
@@ -42,7 +48,13 @@ final class CrudReference
     {
         $a = $this->actors[$actor];
 
-        return $a['system'] && $header !== null ? $header : $a['home'];
+        return $a['system'] && $header !== null && ! $this->spec->homePartition ? $header : $a['home'];
+    }
+
+    /** A live record of $partition that is gone for $actor alone (CrudSpec::$hiddenFrom). */
+    public function hiddenFrom(string $actor, array $rec): bool
+    {
+        return $this->spec->hiddenFrom !== null && (bool) ($this->spec->hiddenFrom)($this, $actor, $rec);
     }
 
     public function isAdmin(string $actor, string $partition): bool
@@ -62,7 +74,7 @@ final class CrudReference
     public function canRead(string $actor, string $partition, string $id): bool
     {
         $rec = $this->records[$id] ?? null;
-        if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition) {
+        if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition || $this->hiddenFrom($actor, $rec)) {
             return false;
         }
         if ($this->spec->readRule !== null) {
@@ -78,7 +90,7 @@ final class CrudReference
     public function readStatus(string $actor, string $partition, string $id): int
     {
         $rec = $this->records[$id] ?? null;
-        if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition) {
+        if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition || $this->hiddenFrom($actor, $rec)) {
             return 404;
         }
 
@@ -89,7 +101,7 @@ final class CrudReference
     public function writeStatus(string $actor, string $partition, string $id): int
     {
         $rec = $this->records[$id] ?? null;
-        if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition) {
+        if ($rec === null || $rec['deleted'] || $rec['partition'] !== $partition || $this->hiddenFrom($actor, $rec)) {
             return 404;
         }
         $may = $this->spec->writeRule !== null
@@ -227,7 +239,8 @@ final class CrudReference
             }
         }
         if ($this->spec->extraHaystacks !== null) {
-            foreach (($this->spec->extraHaystacks)($fields) as $text) {
+            // (the record as a second argument: private messages search their sender's name)
+            foreach (($this->spec->extraHaystacks)($fields, $this->records[$id]) as $text) {
                 $out[] = $text;
             }
         }

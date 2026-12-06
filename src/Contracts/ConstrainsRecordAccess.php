@@ -17,8 +17,13 @@ namespace NewSolari\Core\Contracts;
  * It can only take access away: an action is allowed when the generic rules allow it AND this
  * returns true.
  *
- * Implemented by: BlockNote (an old version, is_current = false, is readable by its owner,
- * partition admins and system users only).
+ * Implemented by (2026-12-05):
+ *  - BlockNote (blocknotes): a removed note's blocks are no one's, for any action; an old version
+ *    (is_current = false) is readable by system users, and in its partition by its owner and the
+ *    partition's admins, only.
+ *  - BroadcastMessage (broadcast-messages): a broadcast not yet released - not sent, and no
+ *    scheduled time that has passed - is read only by its author, its partition's admins and
+ *    system users (verification/smt/m19_visibility.py B5).
  */
 interface ConstrainsRecordAccess
 {

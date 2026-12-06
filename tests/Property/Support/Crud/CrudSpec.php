@@ -161,6 +161,82 @@ final class CrudSpec
     /** Steps per sequence (at most), sequences per run in normal mode. */
     public int $maxSteps = 14;
 
+    // ------------------------------------------------------------ participants' copies (PM-04, 2026-12-03)
+    // A record whose participants each hold a copy with flags of their own (private messages:
+    // the recipients' copies, the sender's flags on the message itself). Each knob defaults to the
+    // behaviour above; a module that uses them states its rules in its spec.
+
+    /** The routes are behind `partition.home`: every actor, a system user too, works in their home partition. */
+    public bool $homePartition = false;
+
+    /**
+     * A live record of the partition that is gone for one actor alone (404 by id, in no list):
+     * fn (CrudReference $m, string $actor, array $rec): bool (a message its sender deleted for themselves).
+     */
+    public ?\Closure $hiddenFrom = null;
+
+    /** What delete answers for a record of the caller's partition they may not delete (null: $forbiddenStatus). */
+    public ?int $forbiddenDeleteStatus = null;
+
+    /**
+     * Body keys besides the fields, drawn when the step runs (they may name other records):
+     * fn (?CrudRandom $r, CrudReference $m, string $actor, string $partition, string $op): array{0: array<string, mixed>, 1: list<string>, 2: mixed},
+     * the keys, the reasons the request is refused for them (none: accepted) and a plan for
+     * $created. With no CrudRandom: a valid create body for a seed record.
+     */
+    public ?\Closure $bodyExtra = null;
+
+    /** The model's new record after a create, from $bodyExtra's plan: fn (CrudReference $m, string $actor, array $rec, mixed $plan): array. */
+    public ?\Closure $created = null;
+
+    /**
+     * The model's record after an accepted update: fn (CrudReference $m, string $actor, array $rec, array $values, array $sent): array,
+     * $values evaluate()'s fields after the write, $sent the fields sent (null: the fields become
+     * $values and updated_by the caller).
+     */
+    public ?\Closure $updated = null;
+
+    /** What an accepted delete does to the model: fn (CrudReference $m, string $actor, string $id): void (null: deleted, deleted_by the caller). */
+    public ?\Closure $deleted = null;
+
+    /** The fields an answer shows a user: fn (string $userId, array $rec, string $op): array (null: the record's fields). */
+    public ?\Closure $view = null;
+
+    /** The module's own check of a record in an answer: fn (CrudReference $m, string $userId, array $rec, array $item, string $op): ?string, the difference ($rec: the model's record, a new one too). */
+    public ?\Closure $itemCheck = null;
+
+    /** Other tables against the model after every step: fn (CrudReference $m): ?string, the difference. */
+    public ?\Closure $compareMore = null;
+
+    /**
+     * Routes on one record besides the CRUD ones (mark as read): name => [method, path after the
+     * record's, fn (CrudReference $m, string $actor, string $partition, string $id): int the status,
+     * fn (CrudReference $m, string $actor, string $id): void what a 200 does to the model].
+     *
+     * @var array<string, array{0: string, 1: string, 2: \Closure, 3: \Closure}>
+     */
+    public array $actions = [];
+
+    /**
+     * Lists besides the CRUD list (an inbox): name => [path after basePath, fn (CrudReference $m,
+     * string $actor, string $partition): list<string> the ids it shows]; read with $listFrom, each
+     * record checked through $view with the op 'view:<name>'.
+     *
+     * @var array<string, array{0: string, 1: \Closure}>
+     */
+    public array $views = [];
+
+    /**
+     * Sequences run before the generated ones, in the generated commands' form (op, actor,
+     * header; target ['slot', n]; body and outcomes; inject; term, filter, format, action, view as
+     * the op needs; a write's $bodyExtra keys as 'extra' => fn (CrudReference $m): array{0, 1, 2},
+     * $bodyExtra's result for this step): outcomes a coverage gate asks for are then reached by
+     * construction, not by the luck of the draw.
+     *
+     * @var list<list<array<string, mixed>>>
+     */
+    public array $fixedSequences = [];
+
     /**
      * @param  class-string  $modelClass
      * @param  list<CrudField>  $fields
