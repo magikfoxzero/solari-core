@@ -46,6 +46,12 @@ trait RouteSweep
         'bottles' => 'the welcome bottles sent to the caller',
         'bottle_interactions' => 'the caller receiving the welcome bottles',
         'identity_users' => 'the partition\'s bottle_ocean sender',
+        // youtube-transcripts: YouTubeImport::start() creates the caller's lock row (user_id and
+        // timestamps only, no partition: what the per-user limits' SELECT ... FOR UPDATE locks) before
+        // the transaction that may then refuse the import (409 a channel being imported, 429 a limit):
+        // inserted inside it, two first requests deadlocked upgrading the lock. Found by the deep run
+        // of 2026-12-06 (a refused re-import); the caller's own row only
+        'youtube_import_users' => 'the caller\'s import lock row',
     ];
 
     /**
@@ -86,6 +92,11 @@ trait RouteSweep
     private function ownFirstUseRow(string $table, string $json, string $actor): bool
     {
         $row = json_decode($json, true);
+        if ($table === 'youtube_import_users') {
+            // one row per user, no partition column: the caller's own, nothing else in it
+            return ($row['user_id'] ?? null) === TenantWorld::userId($actor)
+                && array_diff(array_keys((array) $row), ['user_id', 'created_at', 'updated_at']) === [];
+        }
         $home = DB::table('identity_users')->where('record_id', TenantWorld::userId($actor))->value('partition_id');
         if (($row['partition_id'] ?? null) !== $home) {
             return false;

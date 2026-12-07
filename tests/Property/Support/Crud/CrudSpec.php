@@ -211,9 +211,12 @@ final class CrudSpec
     /**
      * Routes on one record besides the CRUD ones (mark as read): name => [method, path after the
      * record's, fn (CrudReference $m, string $actor, string $partition, string $id): int the status,
-     * fn (CrudReference $m, string $actor, string $id): void what a 200 does to the model].
+     * fn (CrudReference $m, string $actor, string $id): void what a 200 does to the model, and
+     * optionally (YT-04) fn (CrudReference $m, string $actor, string $id, int $status, array $json): ?string,
+     * the answer's check (run before the model changes; the difference), and fn (int $status): bool,
+     * the statuses whose answer changes the model (null: 200 only)].
      *
-     * @var array<string, array{0: string, 1: string, 2: \Closure, 3: \Closure}>
+     * @var array<string, array{0: string, 1: string, 2: \Closure, 3: \Closure, 4?: ?\Closure, 5?: ?\Closure}>
      */
     public array $actions = [];
 
@@ -236,6 +239,48 @@ final class CrudSpec
      * @var list<list<array<string, mixed>>>
      */
     public array $fixedSequences = [];
+
+    // ------------------------------------------------------- queued imports and own steps (YT-04, 2026-12-06)
+    // A module whose create queues a job against an upstream (youtube-transcripts: a channel's import
+    // from YouTube), with routes besides the CRUD ones. Each knob defaults to the behaviour above:
+    // every other spec decodes the same sequences and runs them as before.
+
+    /** What an accepted create answers (an import: 202, its job queued). */
+    public int $createStatus = 201;
+
+    /**
+     * A fake upstream for the module's code (its queued jobs, run in a step): fn (): array, URL
+     * pattern => response as Http::fake() takes them, registered before the harness's catch-all
+     * 503 (null: the catch-all alone).
+     */
+    public ?\Closure $upstream = null;
+
+    /**
+     * Who sees a live record of the working partition in a list: fn (CrudReference $m, string $actor,
+     * string $partition, array $rec): bool (null: whoever reads it, $readRule). A module whose list
+     * and show disagree (youtube-transcripts: show by id is the partition's, the list the visibility
+     * scope's).
+     */
+    public ?\Closure $listRule = null;
+
+    /**
+     * Run at the start of every sequence, inside its savepoint: fn (CrudReference $m): void (a queue
+     * faked anew, so a step that runs the queued jobs runs this sequence's own).
+     */
+    public ?\Closure $beforeSequence = null;
+
+    /**
+     * Steps besides the CRUD operations, the actions and the views: name => [weight,
+     * fn (CrudRandom $r, CrudReference $m, string $actor, string $partition, ?string $header, array $args): array],
+     * the step's plan, drawn when it runs ($args: a fixed sequence's choices, its command's 'args'). A request: method, path, body (null: none), expect (the
+     * statuses the model allows) and why, check: fn (int $status, array $json, string $text): ?string
+     * (the difference), apply: fn (int $status, array $json): void (what it does to the model),
+     * outcomes: fn (int $status): list<string>, label. Or, with method null, work of the system with no
+     * request (run: fn (): void, then apply and outcomes; the queued jobs run).
+     *
+     * @var array<string, array{0: int, 1: \Closure}>
+     */
+    public array $requests = [];
 
     /**
      * @param  class-string  $modelClass

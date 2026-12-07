@@ -610,9 +610,12 @@ trait MiniAppControllerTrait
 
             // Check if export was truncated. Exports return ['format' => ..., 'data' => rows|csv];
             // counting $exportData itself always gave 2 (its keys), so truncation never showed.
+            // A CSV's rows are its records less the header, read as CSV: its newlines counted a
+            // cell with a line break as one more row, and could raise the "limited" warning on an
+            // export below the limit (BLK-2, 2026-12-05; coverage/core.md CORE-49).
             $rows = is_array($exportData) && array_key_exists('data', $exportData) ? $exportData['data'] : $exportData;
             $rowCount = is_array($rows) ? count($rows)
-                : (is_string($rows) && $rows !== '' ? max(0, substr_count(rtrim($rows, "\n"), "\n")) : 0); // CSV: lines minus header
+                : (is_string($rows) && $rows !== '' ? max(0, \NewSolari\Core\Support\CsvExport::recordCount($rows) - 1) : 0); // CSV: records minus header
             $wasTruncated = $rowCount >= ApiConstants::EXPORT_MAX_ROWS;
 
             $response = [

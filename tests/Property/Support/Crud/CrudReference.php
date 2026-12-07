@@ -34,6 +34,14 @@ final class CrudReference
     public array $outcomes = [];
 
     /**
+     * The spec's own model state beyond the records (YT-04: youtube-transcripts' imports and videos,
+     * CrudSpec::$requests), copied with the model for every sequence.
+     *
+     * @var array<string, mixed>
+     */
+    public array $state = [];
+
+    /**
      * @param  array<string, array{id: string, home: string, system: bool, admin_of: list<string>}>  $actors
      */
     public function __construct(
@@ -114,7 +122,19 @@ final class CrudReference
     /** @return list<string> ids $actor lists in $partition, in creation order */
     public function visible(string $actor, string $partition): array
     {
-        return array_values(array_filter($this->order, fn (string $id) => $this->canRead($actor, $partition, $id)));
+        return array_values(array_filter($this->order, fn (string $id) => $this->canList($actor, $partition, $id)));
+    }
+
+    /** Listed (and searched, exported) for $actor in $partition: CrudSpec::$listRule, else canRead(). */
+    public function canList(string $actor, string $partition, string $id): bool
+    {
+        if ($this->spec->listRule === null) {
+            return $this->canRead($actor, $partition, $id);
+        }
+        $rec = $this->records[$id] ?? null;
+
+        return $rec !== null && ! $rec['deleted'] && $rec['partition'] === $partition && ! $this->hiddenFrom($actor, $rec)
+            && (bool) ($this->spec->listRule)($this, $actor, $partition, $rec);
     }
 
     /**

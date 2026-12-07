@@ -26,7 +26,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 
-class AuthenticationMiddleware
+class AuthenticationMiddleware implements \Illuminate\Contracts\Auth\Middleware\AuthenticatesRequests
 {
     /**
      * Failed bearer-token validations per client IP, within TOKEN_FAILURE_WINDOW seconds, after

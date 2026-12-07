@@ -3,6 +3,7 @@
 namespace NewSolari\Core\Entity\Traits;
 
 use NewSolari\Core\Contracts\IdentityUserContract;
+use NewSolari\Core\Entity\DeletionLedger;
 use NewSolari\Core\Entity\Models\RecordShare;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Support\Collection;
@@ -66,11 +67,24 @@ trait Shareable
 
             // Update shares - the operation is already within the model's transaction context
             // Avoid nesting DB::transaction() to prevent SQLite issues
+            // The live shares (the relation's notDeleted scope): a share revoked before keeps its
+            // revoker and is not taken. Those soft-deleted here are recorded as taken by this
+            // record's deletion (DeletionLedger, 2026-12-06): its restore brings them back.
+            $taken = [];
             try {
-                $model->shares()->update([
-                    'deleted' => true,
-                    'deleted_by' => $userId,
-                ]);
+                $shareIds = [];
+                foreach ($model->shares()->pluck('record_id') as $shareId) {
+                    if (is_string($shareId)) {
+                        $shareIds[] = $shareId;
+                    }
+                }
+                if ($shareIds !== []) {
+                    RecordShare::withoutGlobalScopes()->whereIn('record_id', $shareIds)->update([
+                        'deleted' => true,
+                        'deleted_by' => $userId,
+                    ]);
+                    $taken = $shareIds;
+                }
             } catch (\Exception $e) {
                 \Log::warning('Failed to soft delete shares during model deletion', [
                     'model_type' => get_class($model),
@@ -78,6 +92,9 @@ trait Shareable
                     'error' => $e->getMessage(),
                 ]);
             }
+            // outside the catch: a deletion that cannot record what it took fails (a restore would
+            // not bring it back)
+            DeletionLedger::taken($model, DeletionLedger::SHARES, $taken, RecordShare::class);
         });
     }
 

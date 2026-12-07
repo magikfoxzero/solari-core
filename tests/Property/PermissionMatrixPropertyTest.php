@@ -27,6 +27,8 @@ use PHPUnit\Framework\Attributes\Test;
  *  - lacking that one permission, everything else equal (the members group without it): 403;
  *  - holding it in partition B only (A's group without it; the member also in B's members
  *    group, which has it): 403 in A;
+ *    (a route in OWN_RECORDS_WITHOUT_THE_PERMISSION answers these two with the member's own rows
+ *    only, a record-level rule: their own seeded row shown, another user's never);
  *  - its partition app disabled for A (partition.app:<plugin>): 403 or 404 for the member and for
  *    A's admin alike.
  *
@@ -78,6 +80,19 @@ class PermissionMatrixPropertyTest extends PropertyTestCase
         '#^DELETE api/login-banners/\{id\}$#' => ['admin', 'LoginBannersController::destroy: only system or partition admins delete banners'],
     ];
 
+    /**
+     * Routes that answer a caller lacking their permission with the caller's own rows only - a
+     * record-level rule (each read): pattern over "METHOD uri" => [the permission, the table, its
+     * owner column, why]. Lacking the permission (or holding it in partition B only), the member
+     * gets a 200 that shows their own seeded row, and another user's row of the partition, added
+     * for the check, stays hidden: absent from the list, 403 / 404 by id (ownRecordsFinding()).
+     * The route keeps its place in the sweep with the permission named here, whatever its
+     * middleware or the inventory says (the controller checks it, not a `permission:` middleware).
+     */
+    private const OWN_RECORDS_WITHOUT_THE_PERMISSION = [
+        '#^GET api/support/feedback(/\{id\})?$#' => ['feedback.read', 'support_feedback', 'created_by', 'an author always reads their own feedback, without feedback.read (the owner\'s answer during wave 5): SupportController::feedbackIndex lists the caller\'s own entries, feedbackShow refuses another\'s (403); coverage/support.md SUP-16'],
+    ];
+
     /** @var list<array> */
     private array $routes = [];
 
@@ -87,7 +102,15 @@ class PermissionMatrixPropertyTest extends PropertyTestCase
     {
         parent::setUp();
         $this->setUpWorld();
-        $this->routes = array_values(array_filter(TenantWorld::authenticatedRoutes(), fn ($r) => $r['permission'] !== null));
+        $routes = [];
+        foreach (TenantWorld::authenticatedRoutes() as $r) {
+            // (OWN_RECORDS_WITHOUT_THE_PERMISSION: the permission the controller checks)
+            $r['permission'] ??= self::ownRecordsRule($r['method'].' '.$r['uri'])[0] ?? null;
+            if ($r['permission'] !== null) {
+                $routes[] = $r;
+            }
+        }
+        $this->routes = $routes;
         $this->plans = new RequestPlans($this->world);
     }
 
@@ -125,17 +148,28 @@ class PermissionMatrixPropertyTest extends PropertyTestCase
         $beyond = null;
 
         [$holding, $holdingBody] = $this->withChange(fn () => null, $route, 'a_member');
-        [$lacking, $lackingBody] = $this->withChange(fn () => DB::table('group_permissions')->where('group_id', $aMembers)->where('permission_id', $pid)->delete(), $route, 'a_member');
-        [$elsewhere, $elsewhereBody] = $this->withChange(function () use ($aMembers, $pid) {
+        $lack = fn () => DB::table('group_permissions')->where('group_id', $aMembers)->where('permission_id', $pid)->delete();
+        [$lacking, $lackingBody] = $this->withChange($lack, $route, 'a_member');
+        $onlyInB = function () use ($aMembers, $pid) {
             DB::table('group_permissions')->where('group_id', $aMembers)->where('permission_id', $pid)->delete();
             DB::table('identity_user_groups')->insert(['user_id' => TenantWorld::userId('a_member'), 'group_id' => $this->world->groups[TenantWorld::B]['members']]);
-        }, $route, 'a_member');
+        };
+        [$elsewhere, $elsewhereBody] = $this->withChange($onlyInB, $route, 'a_member');
 
-        if ($lacking !== 403) {
-            $out[] = "{$label}: a member lacking {$perm} got {$lacking}, not 403: {$lackingBody}";
-        }
-        if ($elsewhere !== 403) {
-            $out[] = "{$label}: a member holding {$perm} only in partition B got {$elsewhere} in A, not 403: {$elsewhereBody}";
+        if (self::ownRecordsRule($route['method'].' '.$route['uri']) !== null) {
+            // a record-level rule: the member's own rows only, either way (OWN_RECORDS_WITHOUT_THE_PERMISSION)
+            foreach (["a member lacking {$perm}" => $lack, "a member holding {$perm} only in partition B" => $onlyInB] as $who => $change) {
+                if (($finding = $this->ownRecordsFinding($route, $change, "{$label}: {$who}")) !== null) {
+                    $out[] = $finding;
+                }
+            }
+        } else {
+            if ($lacking !== 403) {
+                $out[] = "{$label}: a member lacking {$perm} got {$lacking}, not 403: {$lackingBody}";
+            }
+            if ($elsewhere !== 403) {
+                $out[] = "{$label}: a member holding {$perm} only in partition B got {$elsewhere} in A, not 403: {$elsewhereBody}";
+            }
         }
         if ($holding === 403) {
             [$admin] = $this->withChange(fn () => null, $route, 'a_admin');
@@ -151,6 +185,63 @@ class PermissionMatrixPropertyTest extends PropertyTestCase
         }
 
         return ['findings' => $out, 'beyond' => $beyond];
+    }
+
+    /** The OWN_RECORDS_WITHOUT_THE_PERMISSION rule over "METHOD uri": [permission, table, owner column, why], or null. */
+    private static function ownRecordsRule(string $key): ?array
+    {
+        foreach (self::OWN_RECORDS_WITHOUT_THE_PERMISSION as $pattern => $rule) {
+            if (preg_match($pattern, $key)) {
+                return $rule;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * A route of OWN_RECORDS_WITHOUT_THE_PERMISSION with the member lacking its permission ($lack):
+     * what is wrong, or null. The member's own seeded row of A must be shown (a 200 naming it) and
+     * another user's row, added to A for the check, never: absent from every answer, and 403 or
+     * 404 asked for by id. Rolled back like withChange().
+     */
+    private function ownRecordsFinding(array $route, callable $lack, string $label): ?string
+    {
+        [, $table, $ownerColumn] = self::ownRecordsRule($route['method'].' '.$route['uri']);
+        $own = TenantWorld::rowId(TenantWorld::A, $table);
+        $other = 'matrix-not-the-members-'.substr(md5($route['uri']), 0, 12);
+        $level = DB::transactionLevel();
+        DB::beginTransaction();
+        try {
+            $lack();
+            $row = (array) DB::table($table)->where('record_id', $own)->first();
+            if (($row[$ownerColumn] ?? null) !== TenantWorld::userId('a_member')) {
+                return "{$label}: the seeded {$table} row of A is not the member's: the rule cannot be checked";
+            }
+            DB::table($table)->insert(array_merge($row, ['record_id' => $other, $ownerColumn => TenantWorld::userId('a_admin')]));
+            $req = $this->plans->build($route, array_fill_keys($route['route']->parameterNames(), 'a'), []);
+            $asks = [['own', $req['uri']]];
+            if ($route['route']->parameterNames() !== []) {
+                $asks[] = ['another user\'s', (string) preg_replace('/\{\w+\}/', $other, $route['uri'])];
+            }
+            foreach ($asks as [$which, $uri]) {
+                [$status, , $info] = $this->sendAndJudge('a_member', $route['method'], $uri, $req['body'], $req['headers'], false, "{$label} ({$which} row)");
+                $body = (string) ($info['body'] ?? '');
+                if (str_contains($body, $other)) {
+                    return "{$label}: the member got another user's {$table} row ({$which} request, {$status}): ".substr($body, 0, 160);
+                }
+                if ($which === 'own' && ($status !== 200 || ! str_contains($body, $own))) {
+                    return "{$label}: the member got {$status} without their own row (expected 200 with it): ".substr($body, 0, 160);
+                }
+                if ($which !== 'own' && ! in_array($status, [403, 404], true)) {
+                    return "{$label}: another user's row by id answered {$status}, not 403 / 404";
+                }
+            }
+
+            return null;
+        } finally {
+            self::rollBackTo($level);
+        }
     }
 
     private function checkBeyond(array $route, ?string $observed): ?string
@@ -198,9 +289,19 @@ class PermissionMatrixPropertyTest extends PropertyTestCase
         foreach ($this->routes as $route) {
             $pid = $this->permissionId((string) $route['permission']);
             $aMembers = $this->world->groups[TenantWorld::A]['members'];
-            [$lacking, $body] = $this->withChange(fn () => DB::table('group_permissions')->where('group_id', $aMembers)->where('permission_id', $pid)->delete(), $route, 'a_member');
+            $lack = fn () => DB::table('group_permissions')->where('group_id', $aMembers)->where('permission_id', $pid)->delete();
+            $label = "{$route['method']} /{$route['uri']} (permission:{$route['permission']})";
+            if (self::ownRecordsRule($route['method'].' '.$route['uri']) !== null) {
+                // a record-level rule: the member's own rows only (OWN_RECORDS_WITHOUT_THE_PERMISSION)
+                if (($finding = $this->ownRecordsFinding($route, $lack, "{$label}: lacking it")) !== null) {
+                    $all[] = $finding;
+                }
+
+                continue;
+            }
+            [$lacking, $body] = $this->withChange($lack, $route, 'a_member');
             if ($lacking !== 403) {
-                $all[] = "{$route['method']} /{$route['uri']} (permission:{$route['permission']}): lacking it, the member got {$lacking}: {$body}";
+                $all[] = "{$label}: lacking it, the member got {$lacking}: {$body}";
             }
         }
         $this->assertGreaterThan(700, count($this->routes));

@@ -3,6 +3,7 @@
 namespace NewSolari\Core\Entity\Traits;
 
 use Illuminate\Database\Eloquent\Builder;
+use NewSolari\Core\Entity\DeletionLedger;
 
 /**
  * Soft delete trait using a boolean 'deleted' column.
@@ -66,24 +67,31 @@ trait SoftDeletes
      * Explicit soft delete method.
      * Sets deleted = true instead of removing the record.
      *
+     * A recorded deletion (DeletionLedger, CORE-RESTORE 2026-12-06): one transaction, and what its
+     * listeners soft-delete with it - SoftDeleteCascade's children, HasUnifiedRelationships' rows,
+     * Shareable's shares - is recorded as taken by this record, so that restore() brings back
+     * exactly that.
+     *
      * @return bool
      */
     public function softDelete(): bool
     {
-        // Fire deleting event
-        if ($this->fireModelEvent('deleting') === false) {
-            return false;
-        }
+        return DeletionLedger::deleting($this, function (): bool {
+            // Fire deleting event
+            if ($this->fireModelEvent('deleting') === false) {
+                return false;
+            }
 
-        // setAttribute()/getAttribute(): what $this->deleted does through Model::__set/__get,
-        // spelled out because the trait cannot declare its host's 'deleted' column
-        $this->setAttribute('deleted', true);
-        $result = $this->save();
+            // setAttribute()/getAttribute(): what $this->deleted does through Model::__set/__get,
+            // spelled out because the trait cannot declare its host's 'deleted' column
+            $this->setAttribute('deleted', true);
+            $result = $this->save();
 
-        // Fire deleted event
-        $this->fireModelEvent('deleted', false);
+            // Fire deleted event
+            $this->fireModelEvent('deleted', false);
 
-        return $result;
+            return $result;
+        });
     }
 
     /**
@@ -112,30 +120,36 @@ trait SoftDeletes
     }
 
     /**
-     * Restore a soft-deleted model.
+     * Restore a soft-deleted model, and exactly what its deletion took with it (the owner's answer
+     * W4-10, 2026-12-05): the children its cascade deleted, the relationship rows (tag links
+     * included) and shares it soft-deleted - each through its own model, so what a child took
+     * comes back with it; a relationship row once both its ends are live. Nothing deleted before
+     * the deletion or on its own after it comes back (DeletionLedger; tla/relations).
      *
      * @return bool
      */
     public function restore(): bool
     {
-        // Fire restoring event
-        if ($this->fireModelEvent('restoring') === false) {
-            return false;
-        }
+        return DeletionLedger::restoring($this, function (): bool {
+            // Fire restoring event
+            if ($this->fireModelEvent('restoring') === false) {
+                return false;
+            }
 
-        $this->setAttribute('deleted', false);
-        // A restored record is deleted by no one: clear deleted_by where the table has it. Only
-        // SoftDeleteCascade's restore cascade cleared it, for children whose $fillable listed it;
-        // a record restored itself kept the deleter of its old deletion.
-        if (\NewSolari\Core\Entity\TableColumns::has($this, 'deleted_by')) {
-            $this->setAttribute('deleted_by', null);
-        }
-        $result = $this->save();
+            $this->setAttribute('deleted', false);
+            // A restored record is deleted by no one: clear deleted_by where the table has it. Only
+            // SoftDeleteCascade's restore cascade cleared it, for children whose $fillable listed it;
+            // a record restored itself kept the deleter of its old deletion.
+            if (\NewSolari\Core\Entity\TableColumns::has($this, 'deleted_by')) {
+                $this->setAttribute('deleted_by', null);
+            }
+            $result = $this->save();
 
-        // Fire restored event
-        $this->fireModelEvent('restored', false);
+            // Fire restored event
+            $this->fireModelEvent('restored', false);
 
-        return $result;
+            return $result;
+        });
     }
 
     /**

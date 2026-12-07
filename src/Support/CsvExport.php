@@ -69,6 +69,37 @@ final class CsvExport
     }
 
     /**
+     * The number of records in a CSV text, as a CSV reader reads them (RFC 4180, as fromRows()
+     * writes them): a quoted cell's line breaks stay in that cell, a blank line is no record. The
+     * header line, if any, counts as one. Counting the newlines of the text instead made a cell with
+     * a line break an extra row (MiniAppControllerTrait::exportWithPlugin()'s row_count, BLK-2's
+     * finding of 2026-12-05).
+     */
+    public static function recordCount(string $csv): int
+    {
+        $stream = fopen('php://temp', 'r+');
+        if ($stream === false) {
+            throw new \RuntimeException('Failed to open a temporary stream to read a CSV');
+        }
+
+        try {
+            fwrite($stream, $csv);
+            rewind($stream);
+            $count = 0;
+            // escape '' as fromRows() writes: a quote is only ever doubled
+            while (($fields = fgetcsv($stream, null, ',', '"', '')) !== false) {
+                if ($fields !== [null]) { // fgetcsv's blank line
+                    $count++;
+                }
+            }
+
+            return $count;
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    /**
      * Neutralise one cell: a string a spreadsheet would read as a formula gets a leading '.
      *
      * Escaped: a cell starting with TAB or CR, and one whose first non-blank character is

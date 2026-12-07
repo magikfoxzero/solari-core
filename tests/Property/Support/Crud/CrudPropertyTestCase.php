@@ -146,7 +146,12 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         ]);
         // nothing leaves the test; queued work is queued, not run (as after a response in production)
         Http::preventStrayRequests();
-        Http::fake(fn () => Http::response(['value' => false, 'result' => 'crud: upstream unavailable'], 503));
+        if ($this->spec->upstream !== null) {
+            // the spec's fake upstream first (CrudSpec::$upstream), then the catch-all
+            Http::fake([...($this->spec->upstream)(), '*' => Http::response(['value' => false, 'result' => 'crud: upstream unavailable'], 503)]);
+        } else {
+            Http::fake(fn () => Http::response(['value' => false, 'result' => 'crud: upstream unavailable'], 503));
+        }
         Queue::fake();
         Event::listen(\Illuminate\Log\Events\MessageLogged::class, function ($event) {
             if ($this->listening && in_array($event->level, ['error', 'critical', 'alert', 'emergency'], true)) {
@@ -265,7 +270,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             }
             [$status, $json, $text] = $this->send($actor, $header, 'POST', $this->spec->basePath, $body);
             $item = $this->itemOf($json, 'create');
-            $this->assertSame(201, $status, "seed create as {$actor} answered {$status}: ".substr($text, 0, 800));
+            $this->assertSame($this->spec->createStatus, $status, "seed create as {$actor} answered {$status}: ".substr($text, 0, 800));
             $this->assertIsArray($item, 'seed create: no result.'.$this->spec->itemKey.': '.substr($text, 0, 800));
             $id = (string) $item['record_id'];
             $this->base->records[$id] = [
@@ -297,6 +302,8 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $master = new CrudRandom($seed);
         $steps = 0;
         $this->reached = [];
+        // an accepted create's own status (CrudSpec::$createStatus: an import's 202)
+        $mustReach = array_map(fn (string $o) => $o === 'create 201' ? 'create '.$this->spec->createStatus : $o, $mustReach);
         if ($this->spec->forbiddenStatus !== 403) { // the module answers no 403 (it hides the record)
             $mustReach = array_values(array_filter($mustReach, fn (string $o) => ! str_ends_with($o, ' 403')));
         }
@@ -403,6 +410,8 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         // every other spec decodes the same sequences)
         $weights['action'] = $this->spec->actions !== [] ? 10 : 0;
         $weights['view'] = $this->spec->views !== [] ? 8 : 0;
+        // and its own steps (CrudSpec::$requests; weight 0 without them, as above)
+        $weights['request'] = $this->spec->requests !== [] ? 16 : 0;
         for ($k = 0; $k < $length; $k++) {
             $first = $k === 0 && $r->chance(0.6); // (drawn for every module: the same seeds decode alike)
             $op = $first && $this->spec->offers('create') ? 'create' : $r->weighted($weights);
@@ -442,6 +451,10 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 break;
             case 'view':
                 $cmd['view'] = $r->pick(array_keys($this->spec->views));
+                break;
+            case 'request':
+                $cmd['request'] = $r->weighted(array_map(fn (array $q) => (int) $q[0], $this->spec->requests));
+                $cmd['extraSeed'] = $r->seed();
                 break;
             case 'show':
             case 'delete':
@@ -561,6 +574,9 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     {
         return self::rolledBack(function () use ($commands, $count) {
             $m = clone $this->base;
+            if ($this->spec->beforeSequence !== null) {
+                ($this->spec->beforeSequence)($m); // (CrudSpec::$beforeSequence: a queue faked anew)
+            }
             $lines = [];
             foreach ($commands as $k => $cmd) {
                 $this->logged = [];
@@ -627,6 +643,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             'export' => $this->opExport($cmd, $m, $actor, $header, $partition, $who),
             'action' => $this->opAction($cmd, $m, $actor, $header, $partition, $who),
             'view' => $this->opView($cmd, $m, $actor, $header, $partition, $who),
+            'request' => $this->opRequest($cmd, $m, $actor, $header, $partition, $who),
         };
 
         return [$line, [...$outcomes, ...$m->outcomes]]; // and what the spec's hooks reached
@@ -642,11 +659,20 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     {
         [$id, $label] = $this->resolveTarget($cmd['target'], $m);
         [$method, $suffix, $rule, $apply] = $this->spec->actions[$cmd['action']];
+        $check = $this->spec->actions[$cmd['action']][4] ?? null;
+        $changes = $this->spec->actions[$cmd['action']][5] ?? null;
         $expected = $rule($m, $actor, $partition, $id);
-        [$status, , $text] = $this->send($actor, $header, $method, $this->spec->basePath.'/'.$id.$suffix);
+        [$status, $json, $text] = $this->send($actor, $header, $method, $this->spec->basePath.'/'.$id.$suffix);
         $line = "{$who} {$method} /{$this->spec->basePath}/{$label}{$suffix} -> {$status}";
         $this->expectStatus($cmd['action'], $status, [$expected], $line, $text, []);
-        if ($status === 200) {
+        // the answer's own check (YT-04), against the model before the action changes it
+        if ($check !== null) {
+            $why = $check($m, $actor, $id, $status, $json);
+            if (is_string($why)) {
+                throw new CrudMismatch("{$cmd['action']}:answer", $why, $line);
+            }
+        }
+        if ($changes !== null ? (bool) $changes($status) : $status === 200) {
             $apply($m, $actor, $id);
         }
 
@@ -674,6 +700,47 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         }
 
         return [$line, ["view {$cmd['view']} {$status}", ...($expectedIds !== [] ? ["view {$cmd['view']} hit"] : [])]];
+    }
+
+    /**
+     * One of the spec's own steps (CrudSpec::$requests, YT-04): the request it plans when the step
+     * runs, its status against the plan's, the plan's own check of the answer, then what it does to
+     * the model; or, with no method, work of the system with no request (the queued jobs run).
+     *
+     * @param  array<string, mixed>  $cmd
+     * @return array{0: string, 1: list<string>}
+     */
+    private function opRequest(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
+    {
+        $name = (string) $cmd['request'];
+        // (a fixed sequence may name the plan's choices: 'args')
+        $plan = ($this->spec->requests[$name][1])(new CrudRandom((int) $cmd['extraSeed']), $m, $actor, $partition, $header, (array) ($cmd['args'] ?? []));
+        $label = (string) ($plan['label'] ?? $name);
+        $more = fn (int $status): array => isset($plan['outcomes']) ? ($plan['outcomes'])($status) : [];
+        if (($plan['method'] ?? null) === null) {
+            self::forgetUser();
+            ($plan['run'])();
+            if (isset($plan['apply'])) {
+                ($plan['apply'])(0, []);
+            }
+
+            return ["{$label} (system)", ["{$name} ran", ...$more(0)]];
+        }
+        $body = $plan['body'] ?? null;
+        [$status, $json, $text] = $this->send($actor, $header, (string) $plan['method'], (string) $plan['path'], $body);
+        $line = "{$who} {$plan['method']} /{$plan['path']} ".($body !== null ? self::short($body).' ' : '')."-> {$status}";
+        $this->expectStatus($name, $status, $plan['expect'], $line, $text, $plan['why'] ?? []);
+        if (isset($plan['check'])) {
+            $why = ($plan['check'])($status, $json, $text);
+            if (is_string($why)) {
+                throw new CrudMismatch("{$name}:answer", $why, $line);
+            }
+        }
+        if (isset($plan['apply'])) {
+            ($plan['apply'])($status, $json);
+        }
+
+        return [$line, ["{$name} {$status}", ...$more($status)]];
     }
 
     /**
@@ -720,10 +787,11 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         $refusal = $this->partitionInputRefusal($actor, $header, $injected, $partition);
         $gate = $this->gateRefusal($m, $actor, $partition, 'create');
         // a gate refuses before the plugin's rules, after a FormRequest's: an invalid body may be either
-        $allowed = $refusal !== null ? [$refusal] : ($gate === null ? [$eval['ok'] ? 201 : 422] : ($eval['ok'] ? [$gate] : [$gate, 422]));
+        $accepted = $this->spec->createStatus; // (CrudSpec::$createStatus: 201, an import's 202)
+        $allowed = $refusal !== null ? [$refusal] : ($gate === null ? [$eval['ok'] ? $accepted : 422] : ($eval['ok'] ? [$gate] : [$gate, 422]));
         $this->expectStatus('create', $status, $allowed, $line, $text, $refusal !== null ? ['partition_id names another partition'] : ($gate !== null ? ['refused before the record: '.$gate, ...$eval['reasons']] : $eval['reasons']));
         $outcomes = ["create {$status}", ...self::takenOutcome($status, $eval['reasons'])];
-        if ($status === 201) {
+        if ($status === $accepted) {
             $item = $this->itemOf($json, 'create');
             if (! is_array($item) || ! is_string($item['record_id'] ?? null)) {
                 throw new CrudMismatch('create:shape', "201 without result.{$this->spec->itemKey}.record_id: ".substr($text, 0, 600), $line);

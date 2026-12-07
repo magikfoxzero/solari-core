@@ -2,11 +2,14 @@
 
 namespace NewSolari\Core\Services;
 
+use Illuminate\Database\Connection;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use NewSolari\Core\Entity\DeletionLedger;
+use NewSolari\Core\Events\RecordsPurging;
 use NewSolari\Core\Support\ArrayShape;
 
 /**
@@ -25,7 +28,10 @@ use NewSolari\Core\Support\ArrayShape;
  * Until then an archived user's password hash and recovery token stayed in identity_users_archive
  * until archive:purge (never, while ARCHIVE_PURGE_DAYS is unset).
  *
- * @phpstan-type TableConfig array{priority: int, enabled: bool, cascade: list<string>, scrub: list<string>}
+ * A table's own retention period (archive.tables.<table>.retention_days) replaces the global one for
+ * that table (since 2026-12-06: retentionDays()).
+ *
+ * @phpstan-type TableConfig array{priority: int, enabled: bool, cascade: list<string>, scrub: list<string>, retention_days: int|null}
  */
 class ArchiveService
 {
@@ -61,7 +67,7 @@ class ArchiveService
             );
         }
 
-        $retentionDays = Config::integer('archive.retention_days', 30);
+        $retentionDays = $this->retentionDays($tableName);
         $batchSize = Config::integer('archive.batch_size', 500);
         $chunkDelayMs = Config::integer('archive.chunk_delay_ms', 100);
         $archiveTable = $this->getArchiveTableName($tableName);
@@ -200,8 +206,7 @@ class ArchiveService
 
         // Only apply retention filter if not ignoring it
         if (! $ignoreRetention) {
-            $retentionDays = Config::integer('archive.retention_days', 30);
-            $cutoffDate = now()->subDays($retentionDays);
+            $cutoffDate = now()->subDays($this->retentionDays($tableName));
             $query->where('updated_at', '<', $cutoffDate);
         }
 
@@ -259,7 +264,20 @@ class ArchiveService
 
         try {
             return DB::transaction(function () use ($tableName, $archiveTable, $recordId, &$mainDeleted, &$archiveDeleted, &$cascadeDeleted) {
-                // Delete from archive table first (if exists)
+                // what the rows stand for outside the database goes too, at once (the files
+                // module's stored bytes: RecordsPurging, 2026-12-06), read while the rows are here
+                event(new RecordsPurging($tableName, 'record_id', $recordId));
+
+                // Its dependants first: a child's foreign key refuses the record's delete
+                // (file_versions.file_id: every file's purge failed with the keys enforced, until
+                // 2026-12-06), and a key that cascades would drop them unaccounted
+                $config = $this->getTableConfig($tableName);
+
+                foreach ($config['cascade'] ?? [] as $childTable) {
+                    $cascadeDeleted += $this->gdprPurgeCascade($childTable, $tableName, $recordId);
+                }
+
+                // Delete from archive table (if exists)
                 if (Schema::hasTable($archiveTable)) {
                     $archiveDeleted = DB::table($archiveTable)
                         ->where('original_record_id', $recordId)
@@ -270,13 +288,9 @@ class ArchiveService
                 $mainDeleted = DB::table($tableName)
                     ->where('record_id', $recordId)
                     ->delete();
-
-                // Handle cascade deletions
-                $config = $this->getTableConfig($tableName);
-
-                foreach ($config['cascade'] ?? [] as $childTable) {
-                    $cascadeDeleted += $this->gdprPurgeCascade($childTable, $tableName, $recordId);
-                }
+                // gone for good: no deletion holds it, and nothing waits for its restore (what its
+                // deletion took is archived on its own from now on; DeletionLedger)
+                DeletionLedger::forgetAll($this->ledgerConnection(), $tableName, $recordId);
 
                 // Log for audit
                 if (config('archive.gdpr.audit_log', true)) {
@@ -330,6 +344,9 @@ class ArchiveService
         $totalArchiveDeleted = 0;
         $totalCascadeDeleted = 0;
         $tables = $this->getEnabledTables();
+        // detail tables before the tables they belong to (the archive's priorities: 1 identity, 2
+        // main records, 3-5 their details): a child's foreign key refuses its parent's delete
+        uasort($tables, fn (array $a, array $b): int => $b['priority'] <=> $a['priority']);
 
         try {
             return DB::transaction(function () use ($userId, $tables, &$totalMainDeleted, &$totalArchiveDeleted, &$totalCascadeDeleted) {
@@ -341,6 +358,19 @@ class ArchiveService
                     // Check if table has created_by column
                     if (! Schema::hasColumn($tableName, 'created_by')) {
                         continue;
+                    }
+
+                    // what the rows stand for outside the database goes too, at once (RecordsPurging)
+                    event(new RecordsPurging($tableName, 'created_by', $userId));
+
+                    // each purged record's dependants first, whoever made them (their keys refuse
+                    // the record's delete)
+                    foreach ($config['cascade'] as $childTable) {
+                        foreach (DB::table($tableName)->where('created_by', $userId)->pluck('record_id') as $parentId) {
+                            if (is_string($parentId)) {
+                                $totalCascadeDeleted += $this->gdprPurgeCascade($childTable, $tableName, $parentId);
+                            }
+                        }
                     }
 
                     $archiveTable = $this->getArchiveTableName($tableName);
@@ -578,6 +608,18 @@ class ArchiveService
         foreach ($records as $record) {
             try {
                 $recordId = self::recordIdOf($record);
+                // taken by a deletion that can still be restored: it goes with that record
+                // (DeletionLedger, 2026-12-06), or comes back with its restore
+                if ($held = $this->heldByRestorableDeletion($sourceTable, $recordId)) {
+                    $skipped++;
+                    Log::info('Archive skipped a record', [
+                        'table' => $sourceTable,
+                        'record_id' => $recordId,
+                        'reason' => $held,
+                    ]);
+
+                    continue;
+                }
                 $plan = $this->dependantPlan($sourceTable, $recordId, [$sourceTable.':'.$recordId => true]);
                 if (is_string($plan)) {
                     $skipped++;
@@ -612,10 +654,48 @@ class ArchiveService
     }
 
     /**
+     * Why a row cannot be archived on its own now: the deletion that took it (DeletionLedger) is a
+     * record that is still in its table, so it can still be restored and bring the row back - the
+     * row is archived with that record (dependantPlan()), or comes back with it. Null when no
+     * deletion holds it, or its taker is gone. Since 2026-12-06 (CORE-RESTORE): until then a
+     * cascaded child or a relationship row was archived on its own after the retention period, and
+     * a later restore of the record could not bring it back.
+     */
+    protected function heldByRestorableDeletion(string $table, string $recordId): ?string
+    {
+        $connection = $this->ledgerConnection();
+        $taker = DeletionLedger::takerOf($connection, $table, $recordId);
+        if ($taker === null || ! Schema::hasTable($taker[0])) {
+            return null;
+        }
+
+        return DB::table($taker[0])->where('record_id', $taker[1])->exists()
+            ? "the deletion of {$taker[0]}:{$taker[1]} took it, and that record can still be restored"
+            : null;
+    }
+
+    /**
+     * The rows the deletion of this record took (DeletionLedger), as [table, record_id].
+     *
+     * @return list<array{string, string}>
+     */
+    protected function ledgerMembers(string $table, string $recordId): array
+    {
+        return DeletionLedger::takenBy($this->ledgerConnection(), $table, $recordId);
+    }
+
+    /** The connection the archive works on (the default one), for the deletion ledger. */
+    private function ledgerConnection(): Connection
+    {
+        return DB::connection();
+    }
+
+    /**
      * Copy one row to its archive table (record_id as original_record_id, with the archive's
      * metadata; its table's `scrub` columns null: archives keep no credentials) and delete it from
      * its table. A row that is gone already (another run archived it) throws, so the caller's
-     * transaction rolls back and nothing is archived twice.
+     * transaction rolls back and nothing is archived twice. Its deletion-ledger entries go with it
+     * (nothing can restore it now, nor anything through it).
      */
     private function moveToArchive(string $table, string $archiveTable, \stdClass $row): void
     {
@@ -638,6 +718,7 @@ class ArchiveService
         if ($deleted !== 1) {
             throw new \RuntimeException("{$table} {$originalRecordId} was not in its table to archive");
         }
+        DeletionLedger::forgetAll($this->ledgerConnection(), $table, $originalRecordId);
     }
 
     /**
@@ -706,8 +787,47 @@ class ArchiveService
             }
         }
 
+        // What the record's deletion took (DeletionLedger, 2026-12-06): its cascaded children,
+        // relationship rows and shares go to the archive with it, in its transaction - while it is
+        // in its table they wait for its restore (heldByRestorableDeletion()). An entry whose row
+        // is live or gone holds nothing (it was restored or archived another way).
+        foreach ($this->ledgerMembers($table, $recordId) as [$memberTable, $memberId]) {
+            $key = $memberTable.':'.$memberId;
+            if (isset($planned[$key]) || ! Schema::hasTable($memberTable)) {
+                continue;
+            }
+            $row = DB::table($memberTable)->where('record_id', $memberId)->first();
+            if (! $row instanceof \stdClass || ! self::isDeletedRow($row)) {
+                continue;
+            }
+            if (! Schema::hasTable($this->getArchiveTableName($memberTable))) {
+                return "its deletion took rows of {$memberTable}, which has no archive table";
+            }
+            if (isset($path[$key])) {
+                return "its dependants lead back to {$key}";
+            }
+            $sub = $this->dependantPlan($memberTable, $memberId, $path + [$key => true]);
+            if (is_string($sub)) {
+                return $sub;
+            }
+            foreach ($sub as $entry) {
+                $subKey = $entry[0].':'.self::recordIdOf($entry[1]);
+                if (! isset($planned[$subKey])) {
+                    $planned[$subKey] = true;
+                    $plan[] = $entry;
+                }
+            }
+            $planned[$key] = true;
+            $plan[] = [$memberTable, $row];
+        }
+
         // A row of any other table whose foreign key names the record: its delete would be
-        // refused, cascade to that row, or null its key
+        // refused, cascade to that row, or null its key (a row archived with it, before it, is
+        // none of these)
+        $plannedIds = [];
+        foreach ($plan as [$plannedTable, $plannedRow]) {
+            $plannedIds[$plannedTable][] = self::recordIdOf($plannedRow);
+        }
         foreach ($this->foreignKeysTo($table) as [$otherTable, $column]) {
             if (in_array($column, $declared[$otherTable] ?? [], true)) {
                 continue;
@@ -715,6 +835,9 @@ class ArchiveService
             $query = DB::table($otherTable)->where($column, $recordId);
             if ($otherTable === $table) {
                 $query->where('record_id', '!=', $recordId);
+            }
+            if (isset($plannedIds[$otherTable])) {
+                $query->whereNotIn('record_id', $plannedIds[$otherTable]);
             }
             if ($query->exists()) {
                 return "{$otherTable}.{$column} names it";
@@ -903,6 +1026,13 @@ class ArchiveService
                     ->whereIn('original_record_id', $childRecordIds)
                     ->delete();
             }
+            // and the archived children of an archived record, which the child table no longer
+            // names (an archived file's versions were left in file_versions_archive, 2026-12-06)
+            if (Schema::hasColumn($childArchiveTable, $parentFk)) {
+                $deleted += DB::table($childArchiveTable)
+                    ->where($parentFk, $parentRecordId)
+                    ->delete();
+            }
         }
 
         // Delete from child main table
@@ -1005,10 +1135,23 @@ class ArchiveService
                 'enabled' => ArrayShape::boolOrNull($entry, 'enabled') ?? true,
                 'cascade' => array_key_exists('cascade', $entry) ? ArrayShape::stringList($entry, 'cascade') : [],
                 'scrub' => array_key_exists('scrub', $entry) ? ArrayShape::stringList($entry, 'scrub') : [],
+                'retention_days' => ArrayShape::intOrNull($entry, 'retention_days'),
             ];
         }
 
         return $configured;
+    }
+
+    /**
+     * Whole days a deleted row of this table stays before archive:records moves it: the table's own
+     * `retention_days` (archive.tables.<table>.retention_days) when set, else the global
+     * archive.retention_days. Since 2026-12-06 (YT-2's finding, the owner's answer for finished
+     * YouTube imports: 90 days; CORE-RESTORE, coverage/core.md CORE-54): until then only the global
+     * value was read, so a table's own period was ignored.
+     */
+    private function retentionDays(string $tableName): int
+    {
+        return $this->getTableConfig($tableName)['retention_days'] ?? Config::integer('archive.retention_days', 30);
     }
 
     /**

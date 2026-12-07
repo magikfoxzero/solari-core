@@ -2,6 +2,7 @@
 
 namespace NewSolari\Core\Entity\Traits;
 
+use NewSolari\Core\Entity\DeletionLedger;
 use NewSolari\Core\Entity\Models\EntityRelationship;
 use NewSolari\Core\Entity\Models\EntityTypeRegistry;
 use NewSolari\Core\Entity\Models\RelationshipTypeRegistry;
@@ -35,6 +36,10 @@ trait HasUnifiedRelationships
      * Note: entity_relationships table uses simple boolean soft delete (deleted column only),
      * not the full deleted_at/deleted_by audit columns used by BaseEntity.
      *
+     * The rows are recorded as taken by this entity's deletion (DeletionLedger, 2026-12-06), so its
+     * restore brings exactly them back (each once its other end is live); a row unlinked before
+     * is not live here, so it is not taken and stays unlinked.
+     *
      * @return int Number of relationships deleted
      */
     public function softDeleteAllRelationships(): int
@@ -42,10 +47,10 @@ trait HasUnifiedRelationships
         $entityType = $this->getEntityType();
         $entityId = $this->getKey();
 
-        // Use batch update instead of individual delete() calls to avoid N+1
-        // This directly updates the database without loading each model
-        // Note: entity_relationships only has boolean 'deleted' column, not deleted_at/deleted_by
-        return EntityRelationship::where(function ($q) use ($entityType, $entityId) {
+        // The live rows of either end, locked (the deletion's transaction) so that the rows recorded
+        // are the rows soft-deleted
+        $ids = [];
+        foreach (EntityRelationship::where(function ($q) use ($entityType, $entityId) {
             $q->where(function ($subQ) use ($entityType, $entityId) {
                 $subQ->where('source_type', $entityType)
                     ->where('source_id', $entityId);
@@ -56,9 +61,26 @@ trait HasUnifiedRelationships
                 });
         })
             ->where('deleted', false) // Only update non-deleted records
-            ->update([
-                'deleted' => true,
-            ]);
+            ->lockForUpdate()
+            ->pluck('record_id') as $id) {
+            if (is_string($id)) {
+                $ids[] = $id;
+            }
+        }
+        if ($ids === []) {
+            return 0;
+        }
+
+        // One batch update instead of individual delete() calls (N+1)
+        $count = 0;
+        foreach (array_chunk($ids, 500) as $chunk) {
+            $count += EntityRelationship::withoutGlobalScopes()->whereIn('record_id', $chunk)
+                ->where('deleted', false)
+                ->update(['deleted' => true]);
+        }
+        DeletionLedger::taken($this, DeletionLedger::RELATIONSHIPS, $ids, EntityRelationship::class);
+
+        return $count;
     }
 
     /**
@@ -279,6 +301,11 @@ trait HasUnifiedRelationships
         $deleted->forceFill($row + ['deleted' => false, 'updated_by' => null]);
         $deleted->setCreatedAt($deleted->freshTimestamp());
         $deleted->save();
+        // a new link: no deletion holds the row any more (its unlink's entry, DeletionLedger)
+        $revivedId = $deleted->getKey();
+        if (is_string($revivedId)) {
+            DeletionLedger::forget($deleted->getConnection(), DeletionLedger::RELATIONSHIPS, [$revivedId]);
+        }
 
         return $deleted;
     }

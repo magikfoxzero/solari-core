@@ -119,8 +119,13 @@ trait HasHierarchy
             }
             $visited[$currentId] = true;
 
-            // Find the parent of the current node, in this record's partition
-            $ancestor = $this->hierarchyQuery($currentId)->first();
+            // Find the parent of the current node, in this record's partition, deleted or not: a
+            // soft-deleted ancestor comes back with its parent column as it is when it is restored,
+            // so a loop through it is a loop. The notDeleted scope ended the walk there, and a move
+            // closing a loop through a soft-deleted record was saved (verification/smt/m20_trees.py
+            // (T4); CORE-RESTORE, 2026-12-06). A row that is gone (archived) cannot come back: the
+            // chain ends there.
+            $ancestor = $this->hierarchyQuery($currentId, true)->first();
 
             if ($ancestor === null) {
                 return false; // End of chain
@@ -138,7 +143,8 @@ trait HasHierarchy
     }
 
     /**
-     * The row with this record_id, in this record's partition when it has one.
+     * The row with this record_id, in this record's partition when it has one; soft-deleted too
+     * when $withDeleted (the loop check's walk).
      *
      * The partition condition was `property_exists($this, 'partition_id')`: an Eloquent attribute
      * is not a PHP property, so it was never applied and the walk followed parent ids into any
@@ -146,9 +152,12 @@ trait HasHierarchy
      *
      * @return \Illuminate\Database\Eloquent\Builder<static>
      */
-    protected function hierarchyQuery(string $recordId): \Illuminate\Database\Eloquent\Builder
+    protected function hierarchyQuery(string $recordId, bool $withDeleted = false): \Illuminate\Database\Eloquent\Builder
     {
         $query = static::query()->where('record_id', $recordId);
+        if ($withDeleted) {
+            $query->withoutGlobalScope('notDeleted');
+        }
         $partitionId = $this->getAttribute('partition_id');
         if (is_string($partitionId) && $partitionId !== '') {
             $query->where('partition_id', $partitionId);
