@@ -9,15 +9,15 @@ use NewSolari\Core\Module\ModuleRegistry;
 use NewSolari\Core\Module\ServiceBus\InProcessServiceBus;
 use NewSolari\Core\Services\EntityTypeRegistryService;
 use NewSolari\Core\Services\PluginRegistry;
-use NewSolari\Core\Services\RelationshipService;
-use NewSolari\Core\Services\RelationshipTypeRegistryService;
 use NewSolari\Core\Services\ShareableTypeRegistry;
 
 class CoreServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
-        $configs = ['security', 'modules', 'ratelimits', 'relationships', 'idempotency'];
+        // ('relationships' - its categories, read by the relationship type registry alone - went
+        // with the registry on 2026-12-06, C-99..C-102)
+        $configs = ['security', 'modules', 'ratelimits', 'idempotency'];
         foreach ($configs as $config) {
             $this->mergeConfigFrom(__DIR__ . '/../config/' . $config . '.php', $config);
         }
@@ -52,16 +52,9 @@ class CoreServiceProvider extends ServiceProvider
             return new EntityTypeRegistryService;
         });
 
-        $this->app->singleton(RelationshipTypeRegistryService::class, function ($app) {
-            return new RelationshipTypeRegistryService;
-        });
-
-        $this->app->singleton(RelationshipService::class, function (\Illuminate\Contracts\Foundation\Application $app) {
-            return new RelationshipService(
-                $app->make(EntityTypeRegistryService::class),
-                $app->make(RelationshipTypeRegistryService::class)
-            );
-        });
+        // (RelationshipTypeRegistryService and RelationshipService were bound here: no caller, no
+        // seeder, no route; removed with the relationship type registry and its table on
+        // 2026-12-06 - relationship types are free text, the owner's answer to C-99..C-102.)
 
         // App\Services\* aliases removed — stubs deleted, all code uses NewSolari\Core\Services\* directly
     }

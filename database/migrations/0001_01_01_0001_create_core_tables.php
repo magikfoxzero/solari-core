@@ -202,35 +202,9 @@ return new class extends Migration
             });
         }
 
-        if (!Schema::hasTable('relationship_type_registry')) {
-            Schema::create('relationship_type_registry', function (Blueprint $table) {
-                $table->string('type_key', 64)->primary();
-                $table->string('category', 32);
-                $table->string('display_name', 128);
-                $table->text('description')->nullable();
-                $table->string('inverse_type', 64)->nullable();
-                $table->boolean('allows_duplicates')->default(false);
-                $table->boolean('requires_metadata')->default(false);
-                $table->json('metadata_schema')->nullable();
-                $table->boolean('supports_priority')->default(false);
-                $table->boolean('supports_primary')->default(false);
-                $table->boolean('is_active')->default(true);
-                $table->boolean('is_system')->default(false);
-                $table->string('plugin_id', 64)->nullable();
-                $table->json('config')->nullable();
-                $table->string('created_by', 36)->nullable();
-                $table->string('updated_by', 36)->nullable();
-                $table->timestamp('deleted_at')->nullable();
-                $table->string('deleted_by', 36)->nullable();
-                $table->timestamps();
-                $table->index('category', 'relationship_type_registry_category_index');
-                $table->index('is_active', 'relationship_type_registry_is_active_index');
-                $table->index('plugin_id', 'relationship_type_registry_plugin_id_index');
-                $table->index(['category', 'is_active'], 'relationship_type_registry_category_is_active_index');
-                $table->index('inverse_type', 'relationship_type_registry_inverse_type_foreign');
-                $table->foreign('inverse_type')->references('type_key')->on('relationship_type_registry')->onDelete('set null');
-            });
-        }
+        // (relationship_type_registry is no longer created: relationship types are free text and
+        // the registry nothing read went on 2026-12-06 (C-99..C-102); a database that has it drops
+        // it in 2026_12_07_000200_drop_relationship_type_registry_table.)
 
         if (!Schema::hasTable('sessions')) {
             Schema::create('sessions', function (Blueprint $table) {

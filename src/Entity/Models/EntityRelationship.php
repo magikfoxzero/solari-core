@@ -12,6 +12,31 @@ use Illuminate\Support\Facades\DB;
 class EntityRelationship extends BaseEntity
 {
     /**
+     * The one rule for a relationship ("link") type, wherever a type enters: the create and sync
+     * routes (RelationshipControllerTrait) and HasUnifiedRelationships::attachEntity() /
+     * syncEntities(). Types are free text (the owner's answer of 2026-12-06): any string with a
+     * non-blank character, at most the column's 64 characters, stored as given. The routes'
+     * value is the request's after the input middleware (trimmed, a blank one null).
+     * RelationshipTypeRuleTest.
+     */
+    public const TYPE_RULE = 'required|string|max:64';
+
+    /**
+     * Refuse a relationship type TYPE_RULE does not take (a ValidationException: a 422 on a
+     * route). attachEntity() took any string: a blank type was stored, and one over 64
+     * characters was stored on SQLite and a database error on MySQL.
+     *
+     * @throws \Illuminate\Validation\ValidationException
+     */
+    public static function checkType(mixed $relationshipType): void
+    {
+        \Illuminate\Support\Facades\Validator::make(
+            ['relationship_type' => $relationshipType],
+            ['relationship_type' => self::TYPE_RULE],
+        )->validate();
+    }
+
+    /**
      * The table associated with the model.
      *
      * @var string
@@ -62,7 +87,7 @@ class EntityRelationship extends BaseEntity
         'source_id' => 'required|string|max:36',
         'target_type' => 'required|string|max:64',
         'target_id' => 'required|string|max:36',
-        'relationship_type' => 'required|string|max:64',
+        'relationship_type' => self::TYPE_RULE,
         'relationship_subtype' => 'nullable|string|max:64',
         'metadata' => 'nullable|array',
         'priority' => 'nullable|integer|min:0',
@@ -134,16 +159,6 @@ class EntityRelationship extends BaseEntity
     public function updater(): BelongsTo
     {
         return $this->belongsTo(IdentityModels::user(), 'updated_by', 'record_id');
-    }
-
-    /**
-     * Get the relationship type definition.
-     *
-     * @return BelongsTo<RelationshipTypeRegistry, $this>
-     */
-    public function typeDefinition(): BelongsTo
-    {
-        return $this->belongsTo(RelationshipTypeRegistry::class, 'relationship_type', 'type_key');
     }
 
     /**
@@ -272,73 +287,9 @@ class EntityRelationship extends BaseEntity
         return $this;
     }
 
-    /**
-     * Check if this relationship has the inverse relationship.
-     */
-    public function hasInverse(): bool
-    {
-        // Load typeDefinition once to avoid N+1 query if not already loaded
-        $typeDefinition = $this->relationLoaded('typeDefinition')
-            ? $this->typeDefinition
-            : $this->load('typeDefinition')->typeDefinition;
-
-        if (! $typeDefinition || ! $typeDefinition->inverse_type) {
-            return false;
-        }
-
-        return static::where('source_type', $this->target_type)
-            ->where('source_id', $this->target_id)
-            ->where('target_type', $this->source_type)
-            ->where('target_id', $this->source_id)
-            ->where('relationship_type', $typeDefinition->inverse_type)
-            ->where('partition_id', $this->partition_id)
-            ->exists();
-    }
-
-    /**
-     * Create the inverse relationship if it doesn't exist.
-     */
-    public function createInverse(): ?EntityRelationship
-    {
-        // Load typeDefinition once and reuse to avoid N+1 query
-        $typeDefinition = $this->relationLoaded('typeDefinition')
-            ? $this->typeDefinition
-            : $this->load('typeDefinition')->typeDefinition;
-
-        // Determine the inverse relationship type:
-        // 1. If type definition exists with inverse_type, use that
-        // 2. Otherwise, use the same relationship_type (self-inverse)
-        $inverseType = ($typeDefinition && $typeDefinition->inverse_type)
-            ? $typeDefinition->inverse_type
-            : $this->relationship_type;
-
-        // Check for existing inverse
-        $inverseExists = static::where('source_type', $this->target_type)
-            ->where('source_id', $this->target_id)
-            ->where('target_type', $this->source_type)
-            ->where('target_id', $this->source_id)
-            ->where('relationship_type', $inverseType)
-            ->where('partition_id', $this->partition_id)
-            ->exists();
-
-        if ($inverseExists) {
-            return null;
-        }
-
-        return static::create([
-            'source_type' => $this->target_type,
-            'source_id' => $this->target_id,
-            'target_type' => $this->source_type,
-            'target_id' => $this->source_id,
-            'relationship_type' => $inverseType,
-            'relationship_subtype' => $this->relationship_subtype,
-            'metadata' => $this->metadata,
-            'priority' => $this->priority,
-            'is_primary' => false,
-            'partition_id' => $this->partition_id,
-            'created_by' => $this->created_by,
-        ]);
-    }
+    // (hasInverse() and createInverse() went with the relationship type registry on 2026-12-06,
+    // C-99..C-102: no caller - a relationship is one bidirectional row - and the inverse types
+    // they read were never registered.)
 
     /**
      * Get a human-readable description of this relationship.

@@ -31,7 +31,10 @@ use Illuminate\Validation\ValidationException;
  *  - creating, updating, deleting and syncing change the entity: they need update access to it
  *    (owner, partition admin, system user, live write share), and read access to every target
  *    (update: to the other end, which the response returns). create_inverse asks to write onto
- *    the target as well, so it needs update access to the target too;
+ *    the target as well, so it needs update access to the target too (a link is one
+ *    bidirectional row and attachEntity() writes no inverse, but who may ask for one is kept as
+ *    it was when the type registry went: C-99..C-102 changed no access rule);
+ *  - a relationship type is free text, one rule wherever it enters (EntityRelationship::TYPE_RULE);
  *  - adding to a folder (any morph alias of Folder) needs write access to that folder.
  *
  * "Access" is RecordAccess: the rules of MiniAppBase::checkDataAccess, plus the model's own rule
@@ -295,7 +298,7 @@ trait RelationshipControllerTrait
                 }
 
                 // Load both source and target for bidirectional display
-                foreach ($query->with(['source', 'target', 'typeDefinition'])->get() as $rel) {
+                foreach ($query->with(['source', 'target'])->get() as $rel) {
                     $relationshipsById[$rel->record_id] = $rel;
                 }
             }
@@ -309,7 +312,7 @@ trait RelationshipControllerTrait
 
                 // Load both source and target for bidirectional display; only add if not already
                 // present (deduplication by record_id)
-                foreach ($query->with(['source', 'target', 'typeDefinition'])->get() as $rel) {
+                foreach ($query->with(['source', 'target'])->get() as $rel) {
                     $relationshipsById[$rel->record_id] ??= $rel;
                 }
             }
@@ -417,13 +420,13 @@ trait RelationshipControllerTrait
             $relationshipsById = [];
 
             if ($asSource) {
-                foreach ($entity->relationshipsAsSource()->with(['target', 'source', 'typeDefinition'])->get() as $rel) {
+                foreach ($entity->relationshipsAsSource()->with(['target', 'source'])->get() as $rel) {
                     $relationshipsById[$rel->record_id] = $rel;
                 }
             }
 
             if ($asTarget) {
-                foreach ($entity->relationshipsAsTarget()->with(['target', 'source', 'typeDefinition'])->get() as $rel) {
+                foreach ($entity->relationshipsAsTarget()->with(['target', 'source'])->get() as $rel) {
                     // Only add if not already present (deduplication)
                     $relationshipsById[$rel->record_id] ??= $rel;
                 }
@@ -490,7 +493,7 @@ trait RelationshipControllerTrait
             $validator = Validator::make($request->all(), [
                 'target_type' => 'required|string|max:64',
                 'target_id' => 'required|string|max:36',
-                'relationship_type' => 'required|string|max:64',
+                'relationship_type' => EntityRelationship::TYPE_RULE,
                 'relationship_subtype' => 'nullable|string|max:64',
                 'metadata' => 'nullable|array',
                 'priority' => 'nullable|integer|min:0',
@@ -536,7 +539,9 @@ trait RelationshipControllerTrait
                 return $invalid;
             }
 
-            // create_inverse asks to write onto the target too: update access to it as well
+            // create_inverse asks to write onto the target too: update access to it as well.
+            // attachEntity() writes one bidirectional row and no inverse, but the rule for who may
+            // ask stays as it was (removing the type registry, C-99..C-102, changed no access rule).
             if ($request->boolean('create_inverse')) {
                 $targetClass = Relation::getMorphedModel($targetType);
                 if ($targetClass === null) {
@@ -610,7 +615,8 @@ trait RelationshipControllerTrait
             // deleted. The access check is relationshipWriteDenied() above.)
             $createdBy = $authenticatedUser->getRecordId();
 
-            // Create relationship
+            // Create relationship. attachEntity() stores the target's morph class, whichever of
+            // its aliases the request names (the SPA sends the plural, 'notes'; D-12)
             $relationship = $entity->attachEntity(
                 $targetId,
                 $relationshipType,
@@ -621,14 +627,13 @@ trait RelationshipControllerTrait
                     // 'nullable|integer': an int, or a digit string from a form body
                     'priority' => $request->filled('priority') ? $request->integer('priority') : 0,
                     'is_primary' => $request->boolean('is_primary', false),
-                    'create_inverse' => $request->boolean('create_inverse', false),
                     'created_by' => $createdBy,
                 ]
             );
 
             return response()->json([
                 'value' => true,
-                'result' => $relationship->load(['target', 'typeDefinition']),
+                'result' => $relationship->load(['target']),
                 'code' => 201,
             ], 201);
         } catch (ModelNotFoundException $e) {
@@ -804,7 +809,7 @@ trait RelationshipControllerTrait
 
             return response()->json([
                 'value' => true,
-                'result' => $relationship->fresh(['target', 'typeDefinition']),
+                'result' => $relationship->fresh(['target']),
                 'code' => 200,
             ]);
         } catch (ModelNotFoundException $e) {
@@ -969,7 +974,7 @@ trait RelationshipControllerTrait
             // Validate request with max limit to prevent DoS
             $validator = Validator::make($request->all(), [
                 'target_type' => 'required|string|max:64',
-                'relationship_type' => 'required|string|max:64',
+                'relationship_type' => EntityRelationship::TYPE_RULE,
                 'entities' => 'required|array|max:200',
                 'entities.*' => 'string|max:36',
                 'metadata' => 'nullable|array',

@@ -30,7 +30,8 @@ use PHPUnit\Framework\Attributes\Test;
  *    not deleted ("Groups are partition-scoped"; "partitions.admin ... when assigned through a group
  *    belonging to the target partition"); a group without a partition is in none;
  *  - a direct user permission holds wherever the user works;
- *  - partition admin of P: through such a group of P holding partitions.admin;
+ *  - partition admin of P: through such a group of P holding partitions.admin, and P is the user's
+ *    home partition (owner's rule, 2026-12-07: a non-system user acts in their home partition only);
  *  - a system user holds every permission and is admin everywhere;
  *  - a request: refused for an inactive account; a non-system user works in their home partition
  *    only, and not while it is deactivated; the route's app must be enabled in the partition the
@@ -185,6 +186,9 @@ class RbacReferencePropertyTest extends PropertyTestCase
     {
         if ($cfg['users'][$u]['system']) {
             return true;
+        }
+        if ($cfg['users'][$u]['home'] !== $w) {
+            return false;
         }
         foreach ($cfg['users'][$u]['groups'] as $g) {
             if ($cfg['groups'][$g]['p'] === $w && self::groupGrants($cfg, $g, 'partitions.admin')) {

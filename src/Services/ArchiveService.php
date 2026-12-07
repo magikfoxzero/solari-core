@@ -1155,6 +1155,27 @@ class ArchiveService
     }
 
     /**
+     * The whole days a deleted row of $tableName stays in its table before archive:records may move
+     * it out (retentionDays(), the same setting), or null when archive:records never moves it: the
+     * archive is off (archive.enabled, which ArchiveDeletedRecordsCommand reads) or the table is not
+     * configured for it, or disabled. "Recently deleted" (core's Deletion\RecentlyDeleted, TRASH-6;
+     * the owner's answer 6, 2026-12-06) shows a deleted record until the archive moves it: this is
+     * when that may happen, read from the archive's own setting, not a copy.
+     */
+    public function keptDays(string $tableName): ?int
+    {
+        if (! Config::boolean('archive.enabled', true)) {
+            return null;
+        }
+        $config = $this->getTableConfig($tableName);
+        if ($config === null || ! $config['enabled']) {
+            return null;
+        }
+
+        return $this->retentionDays($tableName);
+    }
+
+    /**
      * archive.archive_purge_days: whole days, or null (purging disabled).
      */
     private function purgeDays(): ?int

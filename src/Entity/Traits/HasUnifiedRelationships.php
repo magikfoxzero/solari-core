@@ -5,9 +5,9 @@ namespace NewSolari\Core\Entity\Traits;
 use NewSolari\Core\Entity\DeletionLedger;
 use NewSolari\Core\Entity\Models\EntityRelationship;
 use NewSolari\Core\Entity\Models\EntityTypeRegistry;
-use NewSolari\Core\Entity\Models\RelationshipTypeRegistry;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -138,9 +138,17 @@ trait HasUnifiedRelationships
      * we check if a relationship already exists in EITHER direction (A->B or B->A)
      * with the same relationship_type. If found, we return/update that existing record.
      *
+     * The type is free text under EntityRelationship::TYPE_RULE (a ValidationException
+     * otherwise), the same rule the routes apply; no type is looked up, refused as unknown or
+     * asked for metadata (the type registry went on 2026-12-06, C-99..C-102). A target named by
+     * id and type is stored under its morph class, whichever morph alias names it
+     * (storedEntityType(): 'folders' is stored 'folder', D-12).
+     *
      * @param  Model|string  $entity  Entity model or ID
      * @param  array<string, mixed>  $options  Additional options (priority, is_primary, etc.)
      * @param  array<string, mixed>  $metadata
+     *
+     * @throws \Illuminate\Validation\ValidationException a type TYPE_RULE refuses
      */
     public function attachEntity(
         Model|string $entity,
@@ -148,29 +156,19 @@ trait HasUnifiedRelationships
         array $metadata = [],
         array $options = []
     ): EntityRelationship {
+        EntityRelationship::checkType($relationshipType);
+
         // Resolve entity if it's an ID
         if (is_string($entity)) {
             $targetType = $options['target_type'] ?? null;
-            if (! $targetType) {
+            if (! is_string($targetType) || $targetType === '') {
                 throw new \InvalidArgumentException('target_type must be provided when entity is an ID');
             }
+            $targetType = $this->storedEntityType($targetType);
             $targetId = $entity;
         } else {
             $targetType = $this->getEntityType($entity);
             $targetId = $entity->getKey();
-        }
-
-        // Get relationship type definition
-        $typeDef = RelationshipTypeRegistry::findByTypeKey($relationshipType);
-
-        // Validate metadata if required
-        if ($typeDef && $typeDef->requiresMetadata() && empty($metadata)) {
-            throw new \InvalidArgumentException("Metadata is required for relationship type: {$relationshipType}");
-        }
-
-        // Validate metadata schema
-        if ($typeDef && ! empty($metadata)) {
-            $typeDef->validateMetadata($metadata);
         }
 
         // Determine created_by value
@@ -190,9 +188,6 @@ trait HasUnifiedRelationships
             }
         }
 
-        // Check if duplicates are allowed (only when typeDef exists and explicitly allows them)
-        $allowDuplicates = $typeDef && $typeDef->allowsDuplicates();
-
         // The row a new link writes: the same columns whether it is created or revived
         $row = [
             'source_type' => $sourceType,
@@ -208,63 +203,79 @@ trait HasUnifiedRelationships
             'created_by' => $createdBy,
         ];
 
-        if ($allowDuplicates) {
-            // Duplicates allowed - a new relationship (or the deleted one of the same key revived)
-            $relationship = \Illuminate\Support\Facades\DB::transaction(fn () => $this->createOrReviveRelationship($row));
-        } else {
-            // BIDIRECTIONAL: Check for existing relationship in EITHER direction atomically
-            // This ensures we have only ONE record for a bidirectional relationship
-            // Use DB transaction with locking to prevent race conditions (LOGIC-MED-004)
-            $relationship = \Illuminate\Support\Facades\DB::transaction(function () use (
-                $partitionId, $relationshipType, $sourceType, $sourceId, $targetType, $targetId,
-                $options, $metadata, $createdBy, $row
-            ) {
-                // Check forward direction first with lock
-                $existingRelationship = EntityRelationship::where('partition_id', $partitionId)
-                    ->where('relationship_type', $relationshipType)
-                    ->where(function ($query) use ($sourceType, $sourceId, $targetType, $targetId) {
-                        // Check forward direction: this entity -> target
-                        $query->where(function ($q) use ($sourceType, $sourceId, $targetType, $targetId) {
-                            $q->where('source_type', $sourceType)
-                                ->where('source_id', $sourceId)
-                                ->where('target_type', $targetType)
-                                ->where('target_id', $targetId);
-                        })
-                        // OR check reverse direction: target -> this entity
-                            ->orWhere(function ($q) use ($sourceType, $sourceId, $targetType, $targetId) {
-                                $q->where('source_type', $targetType)
-                                    ->where('source_id', $targetId)
-                                    ->where('target_type', $sourceType)
-                                    ->where('target_id', $sourceId);
-                            });
+        // BIDIRECTIONAL: Check for existing relationship in EITHER direction atomically
+        // This ensures we have only ONE record for a bidirectional relationship
+        // Use DB transaction with locking to prevent race conditions (LOGIC-MED-004).
+        // (A type the registry marked allows_duplicates skipped this lookup; none was ever
+        // registered, and the registry is gone.)
+        $relationship = \Illuminate\Support\Facades\DB::transaction(function () use (
+            $partitionId, $relationshipType, $sourceType, $sourceId, $targetType, $targetId,
+            $options, $metadata, $createdBy, $row
+        ) {
+            // Check forward direction first with lock
+            $existingRelationship = EntityRelationship::where('partition_id', $partitionId)
+                ->where('relationship_type', $relationshipType)
+                ->where(function ($query) use ($sourceType, $sourceId, $targetType, $targetId) {
+                    // Check forward direction: this entity -> target
+                    $query->where(function ($q) use ($sourceType, $sourceId, $targetType, $targetId) {
+                        $q->where('source_type', $sourceType)
+                            ->where('source_id', $sourceId)
+                            ->where('target_type', $targetType)
+                            ->where('target_id', $targetId);
                     })
-                    ->lockForUpdate()
-                    ->first();
+                    // OR check reverse direction: target -> this entity
+                        ->orWhere(function ($q) use ($sourceType, $sourceId, $targetType, $targetId) {
+                            $q->where('source_type', $targetType)
+                                ->where('source_id', $targetId)
+                                ->where('target_type', $sourceType)
+                                ->where('target_id', $sourceId);
+                        });
+                })
+                ->lockForUpdate()
+                ->first();
 
-                if ($existingRelationship) {
-                    // Update existing relationship with new metadata/options
-                    $existingRelationship->update([
-                        'relationship_subtype' => $options['relationship_subtype'] ?? $existingRelationship->relationship_subtype,
-                        'metadata' => $metadata ?: $existingRelationship->metadata,
-                        'priority' => $options['priority'] ?? $existingRelationship->priority,
-                        'is_primary' => $options['is_primary'] ?? $existingRelationship->is_primary,
-                        'updated_by' => $createdBy,
-                    ]);
+            if ($existingRelationship) {
+                // Update existing relationship with new metadata/options
+                $existingRelationship->update([
+                    'relationship_subtype' => $options['relationship_subtype'] ?? $existingRelationship->relationship_subtype,
+                    'metadata' => $metadata ?: $existingRelationship->metadata,
+                    'priority' => $options['priority'] ?? $existingRelationship->priority,
+                    'is_primary' => $options['is_primary'] ?? $existingRelationship->is_primary,
+                    'updated_by' => $createdBy,
+                ]);
 
-                    // read under the row lock taken above: it cannot have been deleted
-                    return $existingRelationship->fresh()
-                        ?? throw new \LogicException("Relationship {$existingRelationship->record_id} vanished under its row lock");
-                } else {
-                    // Create new relationship (single record, no inverse needed)
-                    return $this->createOrReviveRelationship($row);
-                }
-            });
-        }
+                // read under the row lock taken above: it cannot have been deleted
+                return $existingRelationship->fresh()
+                    ?? throw new \LogicException("Relationship {$existingRelationship->record_id} vanished under its row lock");
+            }
 
-        // Note: create_inverse option is now ignored - relationships are truly bidirectional
-        // with a single record. The option is kept for backwards compatibility but has no effect.
+            // Create new relationship (single record, no inverse needed)
+            return $this->createOrReviveRelationship($row);
+        });
+
+        // (create_inverse is ignored: a relationship is one bidirectional row.)
 
         return $relationship;
+    }
+
+    /**
+     * The type a relationship row stores for an end named $type: what getEntityType() stores for
+     * a record of the class $type names (its morph class), whichever of the class's morph aliases
+     * $type is. The routes took target_type as sent: the SPA sends the plural ('notes',
+     * 'folders'), stored as such, while a record's own side is stored under its morph class
+     * ('note', 'folder'). The same link then had two spellings: relationshipsAsTarget() (a morph
+     * relation: the morph class) did not see the plural rows, and folders' item counts
+     * (FolderItemCounts, by morph class) missed items linked as 'folders' (D-12, 2026-12-06). A
+     * type the morph map does not know is stored as given.
+     */
+    protected function storedEntityType(string $type): string
+    {
+        $class = Relation::getMorphedModel($type);
+        if ($class === null) { // (a morph map entry is a model class: class-string<Model>)
+            return $type;
+        }
+
+        return $this->getEntityType(new $class);
     }
 
     /**
@@ -386,9 +397,15 @@ trait HasUnifiedRelationships
      * Sync entities for a specific relationship type.
      * BIDIRECTIONAL: Checks both directions when looking for existing relationships.
      *
+     * The type is checked as attachEntity() checks it (EntityRelationship::TYPE_RULE), and
+     * $entityType read as attachEntity() stores it (storedEntityType()), so a link made under
+     * another alias of the same class is the same link, not one to detach and attach again.
+     *
      * @param  array<Model|string>  $entities  Array of entity IDs or models
      * @param  array<string, mixed>  $options
      * @return array{attached: list<string>, detached: list<string>, updated: list<string>} ['attached' => [], 'detached' => [], 'updated' => []]
+     *
+     * @throws \Illuminate\Validation\ValidationException a type TYPE_RULE refuses
      */
     public function syncEntities(
         string $entityType,
@@ -396,6 +413,9 @@ trait HasUnifiedRelationships
         string $relationshipType,
         array $options = []
     ): array {
+        EntityRelationship::checkType($relationshipType);
+        $entityType = $this->storedEntityType($entityType);
+
         $results = [
             'attached' => [],
             'detached' => [],
@@ -597,12 +617,7 @@ trait HasUnifiedRelationships
             return false;
         }
 
-        // Validate metadata
-        $typeDef = RelationshipTypeRegistry::findByTypeKey($relationshipType);
-        if ($typeDef) {
-            $typeDef->validateMetadata($metadata);
-        }
-
+        // (Metadata is free-form: no registered type's schema checks it any more.)
         return $relationship->update([
             'metadata' => $metadata,
             'updated_by' => Auth::id() ?? $relationship->created_by,

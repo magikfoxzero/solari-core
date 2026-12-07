@@ -60,4 +60,16 @@ final class CrudRandom
     {
         return $this->r->getInt(0, PHP_INT_MAX);
     }
+
+    /**
+     * A side stream that leaves this one where it is: seeded from a copy of this stream's state
+     * (and the salt), so a new kind of draw (the CRUD harness's column filters, C-98) changes
+     * nothing this stream draws after it - every earlier spec decodes the same sequences.
+     */
+    public function fork(int $salt): self
+    {
+        $copy = new \Random\Randomizer(clone $this->r->engine);
+
+        return new self($copy->getInt(0, PHP_INT_MAX) ^ $salt);
+    }
 }

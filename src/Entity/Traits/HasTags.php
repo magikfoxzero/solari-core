@@ -6,6 +6,8 @@ use NewSolari\Core\Entity\Models\EntityRelationship;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Provides tag functionality via the unified entity_relationships pivot table.
@@ -107,6 +109,13 @@ trait HasTags
     /**
      * Sync tags — attach missing, detach removed.
      *
+     * Tag ids compare without letter case (as MySQL's collation finds them, and as reference
+     * materials' replaceTags() compares them), and a new tag is linked by its stored id (D-11,
+     * 2026-12-06; SyncTagsLetterCaseTest). The ids were compared exactly (array_diff both
+     * ways), so a kept tag named in another case was new and removed at once: on MySQL the attach
+     * found the live link and the detach then unlinked it (the kept tag was dropped); on SQLite
+     * the attach linked an id no tag has and the detach unlinked the real one.
+     *
      * @param  list<string>  $tagIds
      */
     public function syncTags(array $tagIds, ?string $userId = null): void
@@ -115,19 +124,56 @@ trait HasTags
             $authId = Auth::id(); // the guard's identifier: record_id, a string, for IdentityUser
             $userId = $authId === null ? null : (string) $authId;
         }
-        $currentTagIds = $this->tagIds();
-
-        // Attach new tags
-        $toAttach = array_diff($tagIds, $currentTagIds);
-        foreach ($toAttach as $tagId) {
-            $this->attachTag($tagId, $userId);
+        $current = [];
+        foreach ($this->tagIds() as $id) {
+            $current[strtolower($id)] = $id;
+        }
+        $wanted = []; // one entry per tag, however many cases name it
+        foreach ($tagIds as $id) {
+            $wanted[strtolower($id)] ??= $id;
         }
 
-        // Detach removed tags
-        $toDetach = array_diff($currentTagIds, $tagIds);
-        foreach ($toDetach as $tagId) {
+        // Attach new tags, by the id the tags table holds
+        $toAttach = array_diff_key($wanted, $current);
+        $stored = $this->storedTagIds(array_map(fn (int|string $key): string => (string) $key, array_keys($toAttach)));
+        foreach ($toAttach as $key => $tagId) {
+            $this->attachTag($stored[$key] ?? $tagId, $userId);
+        }
+
+        // Detach removed tags (their links' own ids)
+        foreach (array_diff_key($current, $wanted) as $tagId) {
             $this->detachTag($tagId, $userId);
         }
+    }
+
+    /**
+     * The tags table's ids of the tags named by these lower-case ids, keyed by the lower-case id:
+     * this entity's partition's tags, where this service has the table (else none; a tag not found
+     * is linked by the id as given, as attachTag() links it).
+     *
+     * @param  list<string>  $lowerIds
+     * @return array<string, string>
+     */
+    private function storedTagIds(array $lowerIds): array
+    {
+        if ($lowerIds === [] || ! Schema::hasTable('tags')) {
+            return [];
+        }
+        $stored = [];
+        foreach (array_chunk($lowerIds, 500) as $chunk) {
+            $query = DB::table('tags')->whereIn(DB::raw('LOWER(record_id)'), $chunk);
+            $partition = $this->getAttribute('partition_id');
+            if (is_string($partition) && $partition !== '') {
+                $query->where('partition_id', $partition);
+            }
+            foreach ($query->pluck('record_id') as $id) {
+                if (is_string($id)) {
+                    $stored[strtolower($id)] = $id;
+                }
+            }
+        }
+
+        return $stored;
     }
 
     /**

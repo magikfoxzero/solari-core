@@ -42,8 +42,8 @@ use NewSolari\Core\Tests\Property\Support\PropertyIterationsRollBack;
  *    partition's, a deleted one, an unknown id), 403 for a record of it one may not read / change;
  *  - list, search and export show exactly the live records of the working partition one may read
  *    (search: those whose search fields contain the term, ASCII case-insensitive, LIKE wildcards
- *    taken literally), with the stored values; list filters on the privacy flag, enum columns and
- *    `exclude_meta_app`; unknown filters are ignored;
+ *    taken literally), with the stored values; list filters on the privacy flag, enum columns, ->filter()
+ *    fields, `exclude_meta_app`, core's column rule where the spec opts in; unknown ones are ignored;
  *  - a deleted record stays in the table (deleted = 1, deleted_by = the caller), invisible
  *    everywhere, and a restore (the model's restore(): no HTTP route restores a mini-app record)
  *    brings it back unchanged;
@@ -529,13 +529,29 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         return $out;
     }
 
-    /** @return array<string, string> */
+    /**
+     * A list's filter: [name => value], the value a string, or ['@held', field, n, variant] for a
+     * column filter (resolveFilter(): a value a record holds when the list runs).
+     *
+     * @return array<string, mixed>
+     */
     private function decodeFilter(CrudRandom $r): array
     {
         $enums = array_values(array_filter($this->spec->fields, fn (CrudField $f) => $f->listFilter && $f->kind === CrudField::ENUM));
         $hidden = array_values(array_filter($this->spec->fields, fn (CrudField $f) => $f->hidden));
+        $columns = $this->columnFilters();
         $kind = $r->weighted(['none' => 34, 'privacy' => $this->spec->privacyField === null || ! $this->spec->privacyFilter ? 0 : 24, 'enum' => $enums === [] ? 0 : 16, 'unknown' => 10,
             'meta' => $this->spec->sourceTracking ? 16 : 0, 'hidden' => $hidden === [] ? 0 : 8]);
+        // a column filter (C-98) takes the place of some unfiltered lists, drawn from a side stream:
+        // this stream draws exactly what it drew before, so every spec decodes the same sequences
+        // (the same operations, actors, bodies and outcomes reached) with column filters in them
+        if ($kind === 'none' && $columns !== []) {
+            $side = $r->fork(0x0C98);
+            if ($side->chance(0.6)) {
+                $kind = 'column';
+                $r = $side;
+            }
+        }
 
         return match ($kind) {
             'privacy' => [$this->spec->privacyField => $r->pick(['true', 'false', '1', '0', 'yes', 'no', 'maybe'])],
@@ -548,8 +564,87 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             // a hidden column is no filter (a guess at its value must learn nothing)
             'hidden' => [$r->pick($hidden)->name => $r->pick(['guess', ''])],
             'meta' => ['exclude_meta_app' => $r->pick(['true', 'false', '1', '0', 'maybe'])],
+            // a column filter (C-98): mostly a value a record holds, as sent or padded with blanks,
+            // else one no record holds (a boolean column: any of the query string's spellings)
+            'column' => (function () use ($r, $columns) {
+                $f = $r->pick($columns);
+
+                return [$f->name => ['@held', $f->name, $r->int(0, 999), $r->weighted(['held' => 6, 'padded' => 2, 'none' => 2])]];
+            })(),
             default => [],
         };
+    }
+
+    /** Query keys the lists read as controls, not columns (MiniAppBase::getDataQuery(), the controller trait). */
+    private const CONTROL_KEYS = ['search', 'q', 'folder_id', 'per_page', 'page', 'sort', 'sort_by', 'sort_order', 'order',
+        'direction', 'include_all_sources', 'exclude_meta_app', '_partition_context', '_export_limit'];
+
+    /**
+     * The fields a list filters by besides the enum filters and the privacy field (C-98): those
+     * marked ->filter() of any other kind, and - where the spec says its list follows core's rule
+     * (CrudSpec::$coreColumnFilters) - every field of a kind compared exactly on both databases.
+     * Hidden fields are their own case (no filter at all), and so is a filter the spec's $excluded
+     * names as `?<field>=` (with its reason: blocknotes' ?chain_type=, support FAQ's ?category=).
+     *
+     * @return list<CrudField>
+     */
+    private function columnFilters(): array
+    {
+        $exact = [CrudField::STRING, CrudField::EMAIL, CrudField::URL, CrudField::COLOR, CrudField::ENUM, CrudField::BOOL, CrudField::INT];
+        preg_match_all('/\?([A-Za-z0-9_]+)=/', $this->spec->excluded, $named);
+        $excluded = $named[1];
+
+        return array_values(array_filter($this->spec->fields, fn (CrudField $f) => ! $f->hidden
+            && $f->name !== $this->spec->privacyField && ! in_array($f->name, self::CONTROL_KEYS, true)
+            && ! in_array($f->name, $excluded, true)
+            && ! ($f->listFilter && $f->kind === CrudField::ENUM) // (the 'enum' kind's)
+            && ($f->listFilter || ($this->spec->coreColumnFilters && in_array($f->kind, $exact, true)))));
+    }
+
+    /**
+     * The filter as sent: a column filter's reference resolved against the records as they are now
+     * (a value one of them holds, in order of creation; else one none holds).
+     *
+     * @param  array<string, mixed>  $filter
+     * @return array<string, string>
+     */
+    private function resolveFilter(array $filter, CrudReference $m): array
+    {
+        $out = [];
+        foreach ($filter as $key => $value) {
+            if (! is_array($value) || ($value[0] ?? null) !== '@held') {
+                $out[(string) $key] = (string) $value;
+
+                continue;
+            }
+            [, $name, $n, $variant] = $value;
+            $f = $this->spec->field((string) $name);
+            if ($f->kind === CrudField::BOOL) {
+                $out[(string) $key] = ['true', 'false', '1', '0', 'yes', 'no', 'on', 'off', 'TRUE', 'maybe', '2'][(int) $n % 11];
+
+                continue;
+            }
+            $held = [];
+            foreach ($m->order as $id) {
+                $v = $m->records[$id]['fields'][$f->name] ?? null;
+                if ((is_string($v) && $v !== '' && $v !== CrudReference::ASSIGNED) || is_int($v)) {
+                    $held[] = (string) $v;
+                }
+            }
+            if ($variant === 'none' || $held === []) {
+                $text = $f->kind === CrudField::INT ? (string) (-1 - (int) $n) : 'zz-none-'.$n;
+                while (in_array($text, $held, true)) {
+                    $text .= '0';
+                }
+                $out[(string) $key] = $text;
+
+                continue;
+            }
+            $text = $held[(int) $n % count($held)];
+            $out[(string) $key] = $variant === 'padded' ? " {$text} " : $text;
+        }
+
+        return $out;
     }
 
     private static function uuid(CrudRandom $r): string
@@ -953,7 +1048,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     /** @return array{0: string, 1: list<string>} */
     private function opListRecords(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
     {
-        $filter = $cmd['filter'];
+        $filter = $this->resolveFilter($cmd['filter'], $m);
         $query = ['per_page' => 100] + $filter;
         [$status, $json, $text] = $this->send($actor, $header, 'GET', $this->spec->basePath.'?'.http_build_query($query));
         $line = "{$who} GET /{$this->spec->basePath}?".http_build_query($filter)." -> {$status}";
@@ -997,11 +1092,71 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                     $ids = array_values(array_filter($ids, fn ($id) => ($m->records[$id]['fields']['source_plugin'] ?? null) === null));
                 }
             } elseif ($key !== 'zz_not_a_column' && ! $this->spec->field((string) $key)->hidden) {
-                $ids = array_values(array_filter($ids, fn ($id) => $m->records[$id]['fields'][$key] === $value));
+                // a column filter (core's rule, MiniAppBase::getDataQuery()): the value after
+                // TrimStrings; a blank one is no filter; a boolean column compared as a boolean (a
+                // value that is not one matches nothing, or is a 422 where the field says so:
+                // CrudField::$nonBooleanRefused), an integer one as a number, the rest as the
+                // database compares the column's values (columnEquals()); the field as the caller
+                // sees it where the spec has a $view (a private message's own flags: FILT-6)
+                $f = $this->spec->field((string) $key);
+                $text = trim($value, " \t\n\r\0\x0B");
+                if ($text === '') {
+                    continue;
+                }
+                $want = match ($f->kind) {
+                    CrudField::BOOL => self::booleanText($text),
+                    CrudField::INT => is_numeric($text) ? (float) $text : null,
+                    default => $text,
+                };
+                if ($want === null && $f->nonBooleanRefused) {
+                    return null;
+                }
+                $uid = $m->actors[$actor]['id'];
+                $ids = $want === null ? [] : array_values(array_filter($ids, function ($id) use ($m, $key, $f, $want, $uid) {
+                    $seen = $this->spec->view !== null ? ($this->spec->view)($uid, $m->records[$id], 'list') : $m->records[$id]['fields'];
+                    $stored = $seen[$key] ?? null;
+
+                    return match ($f->kind) {
+                        CrudField::BOOL => $stored !== null && (bool) $stored === $want,
+                        CrudField::INT => is_int($stored) && (float) $stored === $want,
+                        default => is_string($stored) && is_string($want) && $stored !== CrudReference::ASSIGNED
+                            && $this->columnEquals((string) $key, $stored, $want),
+                    };
+                }));
             }
         }
 
         return $ids;
+    }
+
+    /** @var array<string, array{0: string, 1: string}> a column's [character set, collation] (MySQL) */
+    private array $columnCollations = [];
+
+    /**
+     * Whether `<column> = <value>` holds for a stored value: SQLite compares text byte for byte;
+     * MySQL by the column's collation (case and accents ignored, trailing blanks too where it pads),
+     * which the database itself judges here - the reference keeps which records hold which value,
+     * the database only says which two strings its collation takes as equal.
+     */
+    private function columnEquals(string $column, string $stored, string $want): bool
+    {
+        if (! $this->mysql) {
+            return $stored === $want;
+        }
+        if (! isset($this->columnCollations[$column])) {
+            $row = DB::selectOne('select CHARACTER_SET_NAME as cs, COLLATION_NAME as co from information_schema.COLUMNS where TABLE_SCHEMA = database() and TABLE_NAME = ? and COLUMN_NAME = ?',
+                [$this->spec->table, $column]);
+            $cs = is_object($row) && is_string($row->cs ?? null) ? $row->cs : '';
+            $co = is_object($row) && is_string($row->co ?? null) ? $row->co : '';
+            $this->columnCollations[$column] = [$cs, $co];
+        }
+        [$cs, $co] = $this->columnCollations[$column];
+        if ($cs === '' || $co === '' || ! preg_match('/^[a-z0-9_]+$/', $cs.$co)) {
+            return $stored === $want; // not a text column
+        }
+        $row = DB::selectOne("select (convert(? using {$cs}) collate {$co}) = (convert(? using {$cs}) collate {$co}) as eq", [$stored, $want]);
+
+        return is_object($row) && (int) ($row->eq ?? 0) === 1;
     }
 
     /** A query-string boolean ('1' 'true' 'on' 'yes' / '0' 'false' 'off' 'no'), else null. */
@@ -1026,9 +1181,8 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
 
             return [$line, ["search {$status}"]];
         }
-        $short = mb_strlen($trimmed) < $this->spec->searchMinLength; // finds nothing (a module's own minimum)
-        $expectedIds = $short ? [] : array_values(array_filter($m->visible($actor, $partition), fn ($id) => $m->matches($id, $trimmed)));
-        $this->expectStatus('search', $status, [200], $line, $text, $short ? ['shorter than '.$this->spec->searchMinLength] : []);
+        $expectedIds = array_values(array_filter($m->visible($actor, $partition), fn ($id) => $m->matches($id, $trimmed)));
+        $this->expectStatus('search', $status, [200], $line, $text, []);
         $searchFrom = $this->spec->searchFrom ?? $this->spec->listFrom;
         [$items, $total] = $searchFrom !== null ? $searchFrom($json)
             : [$json['result'][$this->spec->searchKey ?? $this->spec->listKey] ?? null, $json['result']['pagination']['total'] ?? null];
@@ -1048,7 +1202,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         if ($limit === null && $total !== null && $total !== count($expectedIds)) {
             throw new CrudMismatch('search:total', 'the total is '.json_encode($total).', expected '.count($expectedIds), $line);
         }
-        $hits = $short ? [] : array_values(array_filter($m->order, fn ($id) => ! $m->records[$id]['deleted'] && $m->matches($id, $trimmed)));
+        $hits = array_values(array_filter($m->order, fn ($id) => ! $m->records[$id]['deleted'] && $m->matches($id, $trimmed)));
 
         return [$line, ['search 200', $expectedIds !== [] ? 'search hit' : ($hits !== [] ? 'search miss' : 'search none')]];
     }
@@ -1495,15 +1649,37 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
             ." (sequence {$index}, case seed {$caseSeed}; reproduce the run with PBT_SEED={$seed})\n"
             .'Shrunk from '.count($commands).' to '.count($small)." steps ({$attempts} replays):\n";
         foreach ($smallResult['lines'] as $n => $line) {
-            $out .= sprintf("  %2d. %s\n", $n + 1, $line);
+            $out .= sprintf("  %2d. %s\n", $n + 1, self::capped($line));
         }
-        $out .= 'Failure ('.$smallResult['failure']['signature'].'): '.$smallResult['failure']['message']."\n";
+        $out .= 'Failure ('.$smallResult['failure']['signature'].'): '.self::capped($smallResult['failure']['message'], 2000)."\n";
         if ($smallResult['logged'] !== []) {
             $out .= "Logged:\n  ".implode("\n  ", array_slice($smallResult['logged'], 0, 6))."\n";
         }
-        $out .= "Shrunk commands: ".json_encode($small, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n";
+        // long values as a prefix and their length (D-37: a 65,535-character body value filled the
+        // log); the seed above replays the commands in full
+        $out .= "Shrunk commands: ".json_encode(self::shortened($small), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n";
 
         return $out;
+    }
+
+    /** Every string in $value longer than 80 characters as its first 24 and its length ("kkkk…(65535 characters)"). */
+    private static function shortened(mixed $value): mixed
+    {
+        if (is_string($value)) {
+            $length = mb_strlen($value);
+
+            return $length > 80 ? mb_substr($value, 0, 24).'…('.$length.' characters)' : $value;
+        }
+
+        return is_array($value) ? array_map(self::shortened(...), $value) : $value;
+    }
+
+    /** A report line of at most $max characters: longer, its first $max and its length. */
+    private static function capped(string $line, int $max = 1000): string
+    {
+        $length = mb_strlen($line);
+
+        return $length > $max ? mb_substr($line, 0, $max).'…('.$length.' characters)' : $line;
     }
 
     /**

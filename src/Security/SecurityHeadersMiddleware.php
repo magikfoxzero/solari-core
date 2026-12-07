@@ -58,14 +58,19 @@ class SecurityHeadersMiddleware
 
     /**
      * Build the Content-Security-Policy header value.
+     *
+     * Styles and fonts from 'self' only: the SPA self-hosts its font (Inter, frontend/public/fonts)
+     * and the gateway's policy (docker/bin/generate.py spa_csp) names no font host. Google Fonts'
+     * hosts (fonts.googleapis.com in style-src, fonts.gstatic.com in font-src) went on 2026-12-06
+     * (B-31; SecurityHeadersCspTest).
      */
     protected function buildContentSecurityPolicy(): string
     {
         $directives = [
             "default-src 'self'",
             "script-src 'self'",
-            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-            "font-src 'self' https://fonts.gstatic.com",
+            "style-src 'self' 'unsafe-inline'",
+            "font-src 'self'",
             "img-src 'self' data: https:",
             "connect-src 'self' ws: wss:",
             "frame-ancestors 'none'",

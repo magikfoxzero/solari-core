@@ -65,8 +65,8 @@ final class CrudSpec
     /** An export answer's data: fn (array $json, string $text, string $format): mixed, the rows (json) or the CSV text. */
     public ?\Closure $exportFrom = null;
 
-    /** A shorter term (after trimming) finds nothing, 200 (invoices: 2). */
-    public int $searchMinLength = 1;
+    // (searchMinLength went in wave 6, FILT-6: a module's own minimum search length, under which a term
+    // found nothing. Every search route takes core's one rule since A-63 removed invoices' 2: no spec set it.)
 
     /** The search answers at most this many records, with no total (null: paged as the list). */
     public ?int $searchLimit = null;
@@ -94,6 +94,23 @@ final class CrudSpec
 
     /** The list takes `?<privacyField>=` as a filter (invoices' own list does not: false). */
     public bool $privacyFilter = true;
+
+    /**
+     * The list follows core's column rule (MiniAppBase::getDataQuery()): every column of the list's
+     * table that the model does not hide is a filter, `?<column>=<value>`, a boolean column compared
+     * as a boolean (a value that is not one matches nothing), an integer one as a number, text as
+     * the database compares it; surrounding blanks are trimmed (TrimStrings), a blank value is no
+     * filter. true: the harness generates such a filter for each field of a kind it compares
+     * exactly on both databases (string, e-mail, URL, colour, enum, boolean, integer). Off by
+     * default: many lists are their own and take only the filters they name (news, invoices,
+     * private messages, support, youtube-transcripts' channels), and the filters a spec marks
+     * ->filter() are generated either way, of any kind (C-98, 2026-12-06): an own list's boolean
+     * filter is read as core's rule reads one unless the field says otherwise
+     * (CrudField::nonBooleanRefused(): a 422), and compares the field as the caller sees it where the
+     * spec has a $view (private messages: a recipient's own flags). One filter is left out by
+     * naming it as `?<field>=` in $excluded, with the reason.
+     */
+    public bool $coreColumnFilters = false;
 
     /**
      * A create records its author as the last writer (updated_by), as MiniAppBase does; false for a
@@ -155,7 +172,10 @@ final class CrudSpec
      */
     public array $extraInjections = [];
 
-    /** What the harness leaves out for this module, and why (printed in the report). */
+    /**
+     * What the harness leaves out for this module, and why (printed in the report). A list filter
+     * named here as `?<field>=` is not generated ($coreColumnFilters).
+     */
     public string $excluded = '';
 
     /** Steps per sequence (at most), sequences per run in normal mode. */

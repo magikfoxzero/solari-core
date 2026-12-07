@@ -637,12 +637,22 @@ abstract class MiniAppBase extends PluginBase
                 }
             }
 
+            // Every morph alias of the model ('note' and 'notes') names this plugin's records: a
+            // link stores its ends under the morph class (HasUnifiedRelationships::
+            // storedEntityType(), D-12, 2026-12-06), which the plugin's own type (the plural) and
+            // the empty registry missed - an item linked from its own side ('note' -> folder) was
+            // not listed by the folder's filter; the plural rows written before are matched too
+            $aliases = array_keys(array_filter(
+                \Illuminate\Database\Eloquent\Relations\Relation::morphMap(),
+                fn ($class) => $class === $modelClass,
+            ));
+            $types = array_values(array_unique(array_filter([$entityTypePlural, $entityTypeSingular, ...$aliases])));
+
             // Find all record IDs that have a relationship with this folder
             // Relationships can be stored in either direction, so check both
             // Support both singular ('folder', 'note') and plural ('folders', 'notes') forms
             $relatedIds = EntityRelationship::where('partition_id', $effectivePartitionId)
-                ->where(function (\Illuminate\Database\Eloquent\Builder $q) use ($folderId, $entityTypePlural, $entityTypeSingular) {
-                    $types = array_values(array_filter([$entityTypePlural, $entityTypeSingular]));
+                ->where(function (\Illuminate\Database\Eloquent\Builder $q) use ($folderId, $types) {
                     // Folder is the source, entity is the target
                     $q->where(function (\Illuminate\Database\Eloquent\Builder $sub) use ($folderId, $types) {
                         $sub->where('source_id', $folderId)
@@ -657,12 +667,10 @@ abstract class MiniAppBase extends PluginBase
                     });
                 })
                 ->get()
-                ->map(function (EntityRelationship $rel) use ($entityTypePlural, $entityTypeSingular) {
-                    // Return the entity ID (not the folder ID)
-                    // Check both singular and plural forms
-                    $isEntitySource = $rel->source_type === $entityTypePlural
-                        || $rel->source_type === $entityTypeSingular;
-                    return $isEntitySource ? $rel->source_id : $rel->target_id;
+                ->map(function (EntityRelationship $rel) use ($folderId) {
+                    // Return the entity ID (not the folder ID): the end that is not the folder
+                    // (by id: by type, a folder linked to a folder read as either end)
+                    return $rel->source_id === $folderId ? $rel->target_id : $rel->source_id;
                 })
                 ->unique()
                 ->values()

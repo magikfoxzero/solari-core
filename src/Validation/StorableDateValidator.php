@@ -77,6 +77,42 @@ class StorableDateValidator extends Validator
         return parent::compareDates($attribute, $value, $parameters, $operator);
     }
 
+    /**
+     * The text the size rules compare for a value: a float is read as the shortest decimal that
+     * is that float - the number the client wrote - not PHP's 14-digit print of it (C-108,
+     * 2026-12-06; NumericSizeExactPropertyTest, NumericMaxAtTheLimitTest).
+     *
+     * Laravel's trim() is `(string) $value` for anything but a string, and a float prints with
+     * 14 significant digits: a JSON number of 15 digits read as a rounded one. A DECIMAL(15,2)
+     * column's largest value, 9999999999999.99, read as 1.0E+13 and was refused by
+     * max:9999999999999.99 (so was ...99.98); gt:, gte:, lt:, lte: (a literal or another field),
+     * min:, between:, size: and multiple_of: compared the rounded number too (2929075102308.50
+     * was not gt: 2929075102308.48). Every size rule reads its value through this method
+     * (getSize() and the comparisons with another field), so one override covers them, in every
+     * app (CoreServiceProvider's Validator::resolver). Strings, integers and the rest are read as
+     * before; a float that is not finite too.
+     *
+     * @param  mixed  $value
+     * @return string
+     */
+    protected function trim($value)
+    {
+        return is_float($value) && is_finite($value) ? self::shortestDecimal($value) : parent::trim($value);
+    }
+
+    /** The shortest decimal text (at most 17 significant digits) that reads back as $value: '.' always (%H, not the locale's). */
+    public static function shortestDecimal(float $value): string
+    {
+        for ($digits = 1; $digits < 17; $digits++) {
+            $text = sprintf("%.{$digits}H", $value);
+            if ((float) $text === $value) {
+                return $text;
+            }
+        }
+
+        return sprintf('%.17H', $value);
+    }
+
     /** Whether $value (already a valid date) names a year MySQL's DATE/DATETIME can store. */
     public static function yearIsStorable(mixed $value): bool
     {

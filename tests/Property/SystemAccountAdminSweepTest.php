@@ -93,6 +93,9 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
         // since 2026-12-01 (owner's answer 2) no admin sets another user's password: any other id
         // is a 403; admins send a reset link instead (POST api/users/{id}/password-reset-link)
         'POST api/users/{id}/password' => 'one\'s own password change only',
+        // since 2026-12-07 (owner's rule: a partition's people are its home users) adding a user to a
+        // partition writes nothing for anyone: 404 for a user homed elsewhere, 409 for a home user
+        'POST api/partitions/{id}/users/{userId}' => 'changes no account at all',
     ];
 
     /** The routes that must be in the sweep (a floor: the list itself is generated) */

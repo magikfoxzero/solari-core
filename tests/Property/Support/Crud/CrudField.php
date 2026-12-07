@@ -75,6 +75,12 @@ final class CrudField
     /** Offered as a list filter (`?name=value`, compared exactly; a bool column as a boolean). */
     public bool $listFilter = false;
 
+    /**
+     * BOOL list filter: a value that is no boolean is a 422, the list's own rule (support feedback's
+     * ?is_starred=, the owner's answer during wave 5), not core's column rule's (it matches nothing).
+     */
+    public bool $nonBooleanRefused = false;
+
     /** STRING: maximum characters. INT / DECIMAL: maximum value. */
     public int|float|null $max = null;
 
@@ -351,6 +357,15 @@ final class CrudField
     public function filter(): self
     {
         $this->listFilter = true;
+
+        return $this;
+    }
+
+    /** A list filter whose value, when it is no boolean, is refused (422): $nonBooleanRefused. */
+    public function nonBooleanRefused(): self
+    {
+        $this->listFilter = true;
+        $this->nonBooleanRefused = true;
 
         return $this;
     }

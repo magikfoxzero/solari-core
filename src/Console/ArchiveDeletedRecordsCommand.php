@@ -123,7 +123,14 @@ class ArchiveDeletedRecordsCommand extends Command
             $totalFailed += $result->failed;
             $progressBar->advance($result->archived + $result->failed);
         } else {
-            // Archive tables in priority order
+            // Archive tables in archive.tables' order (not by `priority`, which only archiveAll()
+            // sorts by). The order is not needed for correctness (C-103, 2026-12-06, core.md
+            // CORE-22): a record is archived together with its declared dependants and with what
+            // its deletion took, in one transaction, decided on the rows as they are then; a row a
+            // restorable deletion took waits for that record whichever table comes first; a
+            // record that a row of another table still names by foreign key is skipped, never
+            // half-archived. The order only decides when such a record goes: if the row naming it
+            // is archived later in this run, the record goes in the next run.
             foreach ($counts as $table => $count) {
                 if ($count > 0) {
                     $result = $archiveService->archiveTable($table, $partitionId, $ignoreRetention);
