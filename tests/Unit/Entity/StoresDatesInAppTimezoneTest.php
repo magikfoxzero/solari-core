@@ -69,6 +69,61 @@ class StoresDatesInAppTimezoneTest extends TestCase
         $this->assertSame('2026-12-01', $probe->fresh()->happens_on->format('Y-m-d'));
     }
 
+    /** @return array<string, array{string, string}> */
+    public static function skippedDayChanges(): array
+    {
+        return [
+            'to the skipped day' => ['1995-01-01', '1994-12-31'],
+            'from the skipped day' => ['1994-12-31', '1995-01-01'],
+        ];
+    }
+
+    /**
+     * A change of a calendar date to or from a day the app timezone skipped is a change, and is
+     * saved. Pacific/Kiritimati went from 30 December 1994 to 1 January 1995: Eloquent's change
+     * check (originalIsEquivalent()) read both texts through fromDateTime() in the app timezone,
+     * where '1994-12-31' is 1 January 1995, so the update looked like none and was dropped - an
+     * event's end date moved to 1994-12-31 answered 200 and kept 1995-01-01 (events' deep run,
+     * x10000, PBT_SEED 20261129, run 4735, 2026-12-07).
+     */
+    #[Test]
+    #[DataProvider('skippedDayChanges')]
+    public function a_change_to_or_from_a_day_the_app_timezone_skipped_is_saved(string $from, string $to): void
+    {
+        $this->inAppTimezone('Pacific/Kiritimati', function () use ($from, $to): void {
+            $probe = TzProbePlainModel::create(['happens_on' => $from]);
+            $probe->happens_on = $to;
+            $this->assertTrue($probe->isDirty('happens_on'), "{$from} -> {$to} is a change");
+            $probe->save();
+            $this->assertSame($to, substr((string) DB::table('tz_probe_plain')->value('happens_on'), 0, 10));
+            $this->assertSame($to, $probe->fresh()->happens_on->format('Y-m-d'));
+        });
+    }
+
+    #[Test]
+    public function the_same_calendar_date_is_not_a_change(): void
+    {
+        $this->inAppTimezone('Pacific/Kiritimati', function (): void {
+            $probe = TzProbePlainModel::create(['happens_on' => '1994-12-31'])->fresh();
+            $probe->happens_on = '1994-12-31';
+            $this->assertFalse($probe->isDirty('happens_on'));
+            $probe->happens_on = '1994-12-31 00:00:00';
+            $this->assertFalse($probe->isDirty('happens_on'));
+        });
+    }
+
+    private function inAppTimezone(string $zone, \Closure $check): void
+    {
+        config(['app.timezone' => $zone]);
+        date_default_timezone_set($zone);
+        try {
+            $check();
+        } finally {
+            config(['app.timezone' => 'UTC']);
+            date_default_timezone_set('UTC');
+        }
+    }
+
     #[Test]
     public function a_plain_model_serializes_calendar_dates_as_plain_dates(): void
     {

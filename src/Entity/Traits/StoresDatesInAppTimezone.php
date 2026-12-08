@@ -132,6 +132,44 @@ trait StoresDatesInAppTimezone
     }
 
     /**
+     * Whether a 'date' / 'immutable_date' attribute is unchanged, compared as the wall-clock text
+     * it is (calendarDateAsWritten() stores it as written). Eloquent compares both sides through
+     * fromDateTime(), which reads offset-less text in the app timezone: on a day that timezone
+     * skipped both sides moved to the next day, so a change to or from it looked like none and was
+     * not saved (Pacific/Kiritimati: '1994-12-31' and '1995-01-01' both read as 1 January 1995; an
+     * event's end date moved to 1994-12-31 answered 200 and kept 1995-01-01 - events' deep run,
+     * 2026-12-07). Other attributes and other values: Eloquent's check.
+     *
+     * @param  string  $key
+     * @return bool
+     */
+    public function originalIsEquivalent($key)
+    {
+        if ($this->hasCast($key, ['date', 'immutable_date']) && array_key_exists($key, $this->original)) {
+            $now = self::plainWallClock($this->attributes[$key] ?? null);
+            $was = self::plainWallClock($this->original[$key]);
+            if ($now !== null && $was !== null) {
+                return $now === $was;
+            }
+        }
+
+        return parent::originalIsEquivalent($key);
+    }
+
+    /** Offset-less 'Y-m-d[ H:i[:s]]' text (as calendarDateAsWritten() takes it) as the wall clock it names; else null. */
+    private static function plainWallClock(mixed $value): ?string
+    {
+        if (! is_string($value) || preg_match('/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$/', $value) !== 1) {
+            return null;
+        }
+        try {
+            return (new DateTimeImmutable($value, new DateTimeZone('UTC')))->format('Y-m-d H:i:s.u');
+        } catch (\Exception) {
+            return null; // not on the calendar: Eloquent's check
+        }
+    }
+
+    /**
      * A stored calendar date as Eloquent's date cast reads it (that day's midnight in the app
      * timezone) — except a day the app timezone skipped, which has no midnight there and which
      * PHP moved to the next day: that one is returned at midnight UTC, still showing its date.
