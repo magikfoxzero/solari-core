@@ -146,6 +146,15 @@ final class CrudSpec
      */
     public ?\Closure $rule = null;
 
+    /**
+     * The name space of the unique fields (CrudField::uniqueInPartition): fn (array $fields, string
+     * $owner): string, from a record's fields after the write and its owner. A value is taken only
+     * by another record of the partition in the same space. Null: one space, the partition. (Tags:
+     * system and partition tags share the partition's, each member's personal tags are their own -
+     * TAGKIND-7, coverage/tags.md TAG-08.)
+     */
+    public ?\Closure $uniqueScope = null;
+
     /** Search text beyond the searchable fields: fn (array $values): list<string>. */
     public ?\Closure $extraHaystacks = null;
 

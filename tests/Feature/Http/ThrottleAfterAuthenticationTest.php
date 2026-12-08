@@ -106,7 +106,7 @@ class ThrottleAfterAuthenticationTest extends TestCase
         }
         $status = $this->withHeaders($headers)->postJson($uri, [])->status();
         $this->flushHeaders();
-        $this->app['auth']->forgetGuards();
+        $this->forgetGuards();
 
         return $status;
     }

@@ -76,7 +76,7 @@ class AuthenticationAuditLogTest extends TestCase
     {
         $request = Request::create($uri, 'POST', [], [], [], $server + ['CONTENT_TYPE' => 'application/json'], json_encode($body));
         app()->instance('request', $request);
-        app('auth')->forgetGuards();
+        $this->forgetGuards();
 
         return (new AuthenticationMiddleware)->handle($request, fn () => response()->json(['ok' => true]));
     }

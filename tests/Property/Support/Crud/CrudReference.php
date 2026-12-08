@@ -143,9 +143,10 @@ final class CrudReference
      *
      * @param  array<string, array{0: string, 1?: mixed}>  $outcomes  field => generation outcome, for the fields sent
      * @param  array<string, mixed>|null  $current  the stored fields (update), null on create
+     * @param  string|null  $owner  the record's owner (the creator on create): its unique fields' name space (CrudSpec::$uniqueScope)
      * @return array{ok: bool, values: array<string, mixed>, reasons: list<string>, fieldLevel: bool}
      */
-    public function evaluate(string $op, array $outcomes, ?array $current, string $partition, ?string $selfId): array
+    public function evaluate(string $op, array $outcomes, ?array $current, string $partition, ?string $selfId, ?string $owner = null): array
     {
         $values = $current ?? [];
         $sent = [];
@@ -208,7 +209,7 @@ final class CrudReference
         if ($reasons === []) {
             foreach ($this->spec->fields as $f) {
                 if ($f->uniqueInPartition && ($values[$f->name] ?? null) !== null && $values[$f->name] !== self::ASSIGNED
-                    && $this->taken($f, $values[$f->name], $partition, $selfId)) {
+                    && $this->taken($f, $values[$f->name], $partition, $selfId, $this->scopeOf($values, $owner))) {
                     $reasons[] = "{$f->name}: taken in the partition";
                 }
             }
@@ -217,11 +218,25 @@ final class CrudReference
         return ['ok' => $reasons === [], 'values' => $values, 'reasons' => $reasons, 'fieldLevel' => $fieldLevel];
     }
 
-    /** Another record of the partition (deleted ones too) has this value (MySQL: case-insensitive). */
-    public function taken(CrudField $f, mixed $value, string $partition, ?string $selfId): bool
+    /**
+     * The name space of a record's unique fields (CrudSpec::$uniqueScope), or null: the partition's one.
+     *
+     * @param  array<string, mixed>  $fields
+     */
+    public function scopeOf(array $fields, ?string $owner): ?string
+    {
+        return $this->spec->uniqueScope === null ? null : (string) ($this->spec->uniqueScope)($fields, $owner ?? '');
+    }
+
+    /**
+     * Another record of the partition (deleted ones too) has this value (MySQL: case-insensitive);
+     * with $scope, only one in that name space (CrudSpec::$uniqueScope).
+     */
+    public function taken(CrudField $f, mixed $value, string $partition, ?string $selfId, ?string $scope = null): bool
     {
         foreach ($this->records as $id => $rec) {
-            if ($id === $selfId || $rec['partition'] !== $partition) {
+            if ($id === $selfId || $rec['partition'] !== $partition
+                || ($scope !== null && $this->scopeOf($rec['fields'], $rec['owner']) !== $scope)) {
                 continue;
             }
             $other = $rec['fields'][$f->name] ?? null;

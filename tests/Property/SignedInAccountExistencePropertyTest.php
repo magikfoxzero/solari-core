@@ -265,7 +265,6 @@ final class SignedInAccountExistencePropertyTest extends PropertyTestCase
             // identity: groups and partitions
             'groups.users.add' => ['POST', 'api/groups/{group}/users/{id}', null],
             'groups.users.remove' => ['DELETE', 'api/groups/{group}/users/{id}', null],
-            'partitions.users.add' => ['POST', 'api/partitions/'.TenantWorld::A.'/users/{id}', null],
             'partitions.users.remove' => ['DELETE', 'api/partitions/'.TenantWorld::A.'/users/{id}', null],
             // identity: system operations naming a user (system users only)
             'system.gdpr-purge' => ['POST', 'api/admin/system/gdpr-purge', ['username' => '{username}'], ['reach' => 'system users only']],

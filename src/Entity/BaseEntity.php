@@ -239,10 +239,10 @@ abstract class BaseEntity extends Model
     }
 
     /**
-     * Set the encrypted attribute.
-     *
+     * Set an attribute (an encrypted one encrypted), returning the parent's answer as Eloquent does.
      * @param  string  $key
      * @param  mixed  $value
+     * @return mixed the model (a set mutator's own answer for a mutated key): chaining works (CORE-64)
      */
     public function setAttribute($key, $value)
     {
@@ -253,7 +253,7 @@ abstract class BaseEntity extends Model
             $value = Crypt::encryptString(self::encryptableText($key, $value));
         }
 
-        parent::setAttribute($key, $this->calendarDateAsWritten($key, $value));
+        return parent::setAttribute($key, $this->calendarDateAsWritten($key, $value));
     }
 
     /**
@@ -322,5 +322,51 @@ abstract class BaseEntity extends Model
         }
 
         return true; // Default to true if no permission method exists
+    }
+
+    /**
+     * A row the database handed back, as a model: a decimal cast's value that came back as a float
+     * is kept as the shortest decimal that is that float (CORE-65). SQLite stores a DECIMAL column
+     * as a REAL and PDO hands it back as a PHP float; Eloquent's decimal cast turned it into text
+     * as PHP prints a float, 14 significant digits, so 9999999999999.99 (decimal(15,2)'s largest)
+     * read as 10000000000000.00 and 4661236844194.17 as 4661236844194.20, and a change to an
+     * amount that prints the same in 14 digits was not even saved (not dirty). Every decimal(p,s)
+     * value with p <= 15 (all of ours) is a float whose shortest decimal is the value itself.
+     * MySQL hands a DECIMAL back as text, never a float, so nothing changes there; a float set in
+     * PHP and not yet saved reads as before (it is not a row). Fetching strings on SQLite would not
+     * help: PDO turns the float into text at the same 14 digits.
+     *
+     * @param  array<string, mixed>  $attributes  the row (the query builder passes its stdClass row)
+     * @param  \UnitEnum|string|null  $connection
+     * @return static
+     */
+    public function newFromBuilder($attributes = [], $connection = null)
+    {
+        $row = (array) $attributes;
+        foreach ($this->getCasts() as $key => $cast) {
+            $value = $row[$key] ?? null;
+            if (is_float($value) && is_finite($value) && $this->isDecimalCast($cast)) {
+                $row[$key] = self::shortestDecimal($value);
+            }
+        }
+
+        return parent::newFromBuilder($row, $connection);
+    }
+
+    /**
+     * $value as the fewest significant digits that read back as it (var_export()'s digits under
+     * serialize_precision -1, without depending on that setting), written without an exponent:
+     * 9999999999999.99, 100 (not 1.0E+2), 0.00001.
+     */
+    private static function shortestDecimal(float $value): string
+    {
+        $digits = 1;
+        while ($digits < 17 && (float) sprintf('%.'.($digits - 1).'E', $value) !== $value) {
+            $digits++;
+        }
+        $scientific = sprintf('%.'.($digits - 1).'E', $value); // d.ddE+x: the exponent follows the E
+        $exponent = (int) substr($scientific, (int) strrpos($scientific, 'E') + 1);
+
+        return sprintf('%.'.max(0, $digits - 1 - $exponent).'F', $value);
     }
 }

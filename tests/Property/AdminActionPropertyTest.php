@@ -305,12 +305,11 @@ class AdminActionPropertyTest extends PropertyTestCase
     }
 
     /**
-     * A user whose home is another partition is attached (POST /api/partitions/{own}/users/{theirs})
-     * only by a system user; anyone else gets the 404 of a user they cannot see - a member of the
-     * user's home partition's admin group included. A partition admin attached another partition's
-     * ordinary user by id - the lookup is unscoped - and then listed their profile (username, email,
-     * names) and direct permissions in GET /api/partitions/{own}/users (reported 2026-11-30, fixed
-     * the same day: PartitionController::addUser, identity's AttachUserOfAnotherPartitionTest).
+     * No one attaches another partition's user to a partition: a partition admin once did, by id
+     * (the lookup was unscoped), and then listed their profile (username, email, names) and direct
+     * permissions in GET /api/partitions/{own}/users (reported 2026-11-30, fixed the same day). The
+     * route (POST /api/partitions/{own}/users/{theirs}) refused every caller from 2026-12-07 and was
+     * removed (IDENT-36): the request reaches no handler, and nothing is written or listed.
      */
     #[Test]
     public function a_partition_admin_cannot_attach_another_partitions_user(): void
@@ -320,7 +319,7 @@ class AdminActionPropertyTest extends PropertyTestCase
             'HTTP_ACCEPT' => 'application/json', 'HTTP_AUTHORIZATION' => 'Bearer '.$this->token('b_admin'), 'HTTP_X_PARTITION_ID' => TenantWorld::B,
         ])->getContent();
 
-        $this->assertSame(404, $status, 'as for a user B\'s admin cannot see');
+        $this->assertContains($status, [404, 405], 'no route handles it');
         $this->assertFalse(DB::table('identity_user_partitions')->where('partition_id', TenantWorld::B)->where('user_id', TenantWorld::userId('a_member'))->exists(),
             'no membership row names A\'s user');
         $this->assertStringNotContainsString(TenantWorld::marker(TenantWorld::A, 'identity_users', 'a_member'), (string) $listed, 'B\'s user list shows nothing of A\'s user');

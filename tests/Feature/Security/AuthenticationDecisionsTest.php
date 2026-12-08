@@ -80,7 +80,7 @@ class AuthenticationDecisionsTest extends TestCase
             $prepare($request);
         }
         app()->instance('request', $request);
-        app('auth')->forgetGuards();
+        $this->forgetGuards();
         $seen = null;
 
         $response = (new AuthenticationMiddleware)->handle($request, function (Request $r) use (&$seen): Response {
@@ -284,7 +284,7 @@ class AuthenticationDecisionsTest extends TestCase
         };
         $request = Request::create($uri, 'POST', [], [], [], ['CONTENT_TYPE' => 'application/json'], json_encode($body ?? []));
         app()->instance('request', $request);
-        app('auth')->forgetGuards();
+        $this->forgetGuards();
         $seen = null;
 
         $response = $middleware->authorizeFor($request, function (Request $r) use (&$seen): Response {

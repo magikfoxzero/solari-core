@@ -260,7 +260,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
                 $outcomes[$k] = ['ok', $v];
             }
             $partition = $this->base->workingPartition($actor, $header);
-            $eval = $this->base->evaluate('create', $outcomes, null, $partition, null);
+            $eval = $this->base->evaluate('create', $outcomes, null, $partition, null, $this->actors[$actor]['id']);
             $this->assertTrue($eval['ok'], 'the spec\'s seed body is not valid by its own rules: '.implode('; ', $eval['reasons']));
             $plan = null;
             if ($this->spec->bodyExtra !== null) {
@@ -874,7 +874,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
     /** @return array{0: string, 1: list<string>} */
     private function opCreate(array $cmd, CrudReference $m, string $actor, ?string $header, string $partition, string $who): array
     {
-        $eval = $m->evaluate('create', $cmd['outcomes'], null, $partition, null);
+        $eval = $m->evaluate('create', $cmd['outcomes'], null, $partition, null, $this->actors[$actor]['id']);
         [$eval, $extra, $plan] = $this->withExtra($cmd, $m, $actor, $partition, 'create', $eval);
         [$body, $injected] = $this->withInjection($extra + $cmd['body'], $cmd['inject'], $m, $partition);
         [$status, $json, $text] = $this->send($actor, $header, 'POST', $this->spec->basePath, $body);
@@ -941,7 +941,7 @@ abstract class CrudPropertyTestCase extends \Tests\TestCase
         [$id, $label] = $this->resolveTarget($cmd['target'], $m);
         $rec = $m->records[$id] ?? null;
         $lookup = $this->gateRefusal($m, $actor, $partition, 'update') ?? $m->writeStatus($actor, $partition, $id);
-        $eval = $m->evaluate('update', $cmd['outcomes'], $rec['fields'] ?? null, $rec['partition'] ?? $partition, $id);
+        $eval = $m->evaluate('update', $cmd['outcomes'], $rec['fields'] ?? null, $rec['partition'] ?? $partition, $id, $rec['owner'] ?? null);
         [$eval, $extra] = $this->withExtra($cmd, $m, $actor, $partition, 'update', $eval);
         if ($lookup === 200) {
             $allowed = [$eval['ok'] ? 200 : 422];

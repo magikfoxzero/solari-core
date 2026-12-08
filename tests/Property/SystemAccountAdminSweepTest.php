@@ -93,16 +93,15 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
         // since 2026-12-01 (owner's answer 2) no admin sets another user's password: any other id
         // is a 403; admins send a reset link instead (POST api/users/{id}/password-reset-link)
         'POST api/users/{id}/password' => 'one\'s own password change only',
-        // since 2026-12-07 (owner's rule: a partition's people are its home users) adding a user to a
-        // partition writes nothing for anyone: 404 for a user homed elsewhere, 409 for a home user
-        'POST api/partitions/{id}/users/{userId}' => 'changes no account at all',
+        // (POST api/partitions/{id}/users/{userId}, which added a user to a partition, wrote nothing
+        // for anyone since 2026-12-07 and is removed: IDENT-36; no_route_adds_a_user_to_a_partition)
     ];
 
     /** The routes that must be in the sweep (a floor: the list itself is generated) */
     private const KNOWN = [
         'PUT api/users/{id}', 'DELETE api/users/{id}', 'POST api/users/{id}/password', 'POST api/users/{id}/password-reset-link',
         'POST api/users/{id}/email-proposal/approve',
-        'POST api/partitions/{id}/users/{userId}', 'DELETE api/partitions/{id}/users/{userId}',
+        'DELETE api/partitions/{id}/users/{userId}',
         'POST api/groups/{id}/users/{userId}', 'DELETE api/groups/{id}/users/{userId}',
         'POST api/users/{userId}/permissions/{permissionId}', 'DELETE api/users/{userId}/permissions/{permissionId}',
         'POST api/users/{userId}/soft-ban', 'DELETE api/users/{userId}/soft-ban',
@@ -230,7 +229,6 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
             // owner's answer 16: a system user approves an admin's proposed address for an account
             // without a verified one (prepared: the account has a proposal and no address)
             'POST api/users/{id}/email-proposal/approve' => [['approve a proposed address', [], null, 'proposal']],
-            'POST api/partitions/{id}/users/{userId}' => [['attach to A', ['id' => $a], null, null], ['attach to B', ['id' => $b], null, null]],
             'DELETE api/partitions/{id}/users/{userId}' => [
                 ['detach from A', ['id' => $a], null, null], ['detach from B', ['id' => $b], null, null],
                 ['detach from home, moving it', ['id' => $account['home']], ['new_home_partition_id' => $other], null],
@@ -317,6 +315,16 @@ class SystemAccountAdminSweepTest extends PropertyTestCase
         } finally {
             self::rollBackTo($level);
         }
+    }
+
+    #[Test]
+    public function no_route_adds_a_user_to_a_partition(): void
+    {
+        // the route refused every caller from 2026-12-07 and was removed (IDENT-36): the sweep's
+        // list is generated from the router, so it must not come back unnoticed
+        $routes = $this->adminUserRoutes();
+        $this->assertArrayHasKey('DELETE api/partitions/{id}/users/{userId}', $routes, 'non-vacuity: the removal route is listed');
+        $this->assertArrayNotHasKey('POST api/partitions/{id}/users/{userId}', $routes);
     }
 
     #[Test]

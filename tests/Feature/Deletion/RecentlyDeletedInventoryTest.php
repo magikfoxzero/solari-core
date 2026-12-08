@@ -23,15 +23,6 @@ class RecentlyDeletedInventoryTest extends TestCase
     use RefreshDatabase;
 
     /**
-     * Listed tables without a deleted_by column: their deleted records are seen by their owner, the
-     * partition's admins and system users, not by whoever deleted them (no record of who did). Each
-     * module's own schema (2026-12-07); a module that adds the column moves out of this list.
-     *
-     * @var list<string>
-     */
-    private const NO_DELETER = ['budgets', 'entities', 'invoices', 'news', 'people', 'places', 'support_tickets'];
-
-    /**
      * Listed tables archive:records never moves (not in archive.tables): their deleted records stay
      * restorable, "kept until" null.
      *
@@ -92,13 +83,19 @@ class RecentlyDeletedInventoryTest extends TestCase
         $this->assertSame(array_keys(RecentlyDeleted::TYPES), array_keys(RecentlyDeleted::types()));
     }
 
+    /**
+     * Every listed table records who deleted a row (deleted_by), which the rule reads
+     * unconditionally: whoever deleted a record sees it. Budgets, entities, invoices, news, people,
+     * places and support tickets had no such column until 2026-12-08 (TRASH-7; their deleted
+     * records were seen by owner, admins and system users only); RecentlyDeletedDeleterTest shows
+     * each module's delete path writing it.
+     */
     #[Test]
     public function test_each_listed_type_is_its_plugins_records_with_the_columns_the_view_reads(): void
     {
-        $noDeleter = [];
         foreach (RecentlyDeleted::types() as $key => $type) {
             $this->assertSame($key, $type->plugin->getEntityType(), "{$key}: the restore route's {type} is the plugin's entity type");
-            foreach (['record_id', 'partition_id', 'deleted', 'created_by', 'updated_at'] as $column) {
+            foreach (['record_id', 'partition_id', 'deleted', 'created_by', 'deleted_by', 'updated_at'] as $column) {
                 $this->assertTrue(Schema::hasColumn($type->table, $column), "{$type->table}.{$column}");
             }
             foreach ($type->title as $spec) {
@@ -106,12 +103,7 @@ class RecentlyDeletedInventoryTest extends TestCase
                     $this->assertTrue(Schema::hasColumn($type->table, $column), "{$key}'s title column {$type->table}.{$column}");
                 }
             }
-            if (! Schema::hasColumn($type->table, 'deleted_by')) {
-                $noDeleter[] = $type->table;
-            }
         }
-        sort($noDeleter);
-        $this->assertSame(self::NO_DELETER, $noDeleter, 'the listed tables that do not record who deleted a row');
     }
 
     /**

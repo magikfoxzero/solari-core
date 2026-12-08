@@ -23,14 +23,21 @@ use NewSolari\Core\Support\IdentityModels;
  * routes serves it (RecentlyDeletedController: list, restore one), and one SPA page.
  *
  * Who sees and restores a deleted record (the owner's rule), and nobody else:
- *  - whoever deleted it (deleted_by),
+ *  - whoever deleted it (deleted_by: every listed table has the column since 2026-12-08, and every
+ *    delete path of their modules writes it - TRASH-7; budgets, entities, invoices, news, people,
+ *    places and support tickets had none, so a deleter who neither owned nor administered the
+ *    record, e.g. an admin since demoted, did not see their deletion),
  *  - the record's owner (created_by, the owner MiniAppBase::checkDataAccess() reads),
  *  - the admins of its partition,
  *  - system users;
  * and only in the partition the caller works in: a system user's selected partition (the one
  * AuthenticationMiddleware validated, else its home), anyone else's home partition (the owner's
  * decision of 2026-12-07: a non-system user is locked to their home partition; membership rows do
- * not count). A record the caller may not restore answers exactly as one that does not exist: it is
+ * not count). One exception: a system record (a tag or folder the platform provides, is_system), and
+ * a record whose deletion took one (a folder holding a system folder), is listed for and restored by
+ * system users only - not its owner, deleter or the partition's admins - as only a system user may
+ * change or delete one (the owner's decision of 2026-12-07, TAGKIND-7; coverage/core.md CORE-67).
+ * A record the caller may not restore answers exactly as one that does not exist: it is
  * not listed, and its restore is the same 404 as an unknown id (no existence oracle).
  *
  * Also needed, as for the module's own routes: the module enabled on the instance (module.enabled),
@@ -213,20 +220,42 @@ final class RecentlyDeleted
             ->where("{$table}.deleted", true)
             ->where("{$table}.partition_id", $partition);
 
+        // the owner or the deleter. Every listed table has deleted_by (RecentlyDeletedInventoryTest):
+        // asked unconditionally, a table without it fails loudly here instead of hiding deletions
         if (! self::administers($user, $partition)) {
             $userId = $user->getRecordId();
-            $hasDeleter = TableColumns::has($query->getModel(), 'deleted_by');
-            $query->where(function (Builder $mine) use ($table, $userId, $hasDeleter): void {
-                $mine->where("{$table}.created_by", $userId);
-                if ($hasDeleter) {
-                    $mine->orWhere("{$table}.deleted_by", $userId);
-                }
+            $query->where(function (Builder $mine) use ($table, $userId): void {
+                $mine->where("{$table}.created_by", $userId)
+                    ->orWhere("{$table}.deleted_by", $userId);
             });
         }
 
+        $ledger = DeletionLedger::available($query->getModel()->getConnection()) ? DeletionLedger::TABLE : null;
+
+        // a system record - a tag or folder the platform provides (is_system) - is a system user's
+        // alone to see and restore, as only a system user may change or delete one
+        // (TagsPlugin::systemTagRefusal(), FoldersPlugin::systemFolderRefusal()); not its owner's,
+        // nor a partition admin's (the owner's decision of 2026-12-07, TAGKIND-7; CORE-67). So is a
+        // record whose deletion took a system record of its table (a member's folder holding a system
+        // folder, which only a system user may delete): its restore would bring that one back.
+        if (! $user->isSystemUser() && TableColumns::has($query->getModel(), 'is_system')) {
+            $query->where("{$table}.is_system", false);
+            if ($ledger !== null) {
+                $query->whereNotExists(function (QueryBuilder $tookSystem) use ($ledger, $table): void {
+                    // the record's own entry, every row of its deletion (one batch), a system one among them
+                    $tookSystem->selectRaw('1')->from("{$ledger} as own")
+                        ->join("{$ledger} as took", 'took.batch_id', '=', 'own.batch_id')
+                        ->join("{$table} as sys", 'sys.record_id', '=', 'took.member_id')
+                        ->whereColumn('own.member_id', "{$table}.record_id")
+                        ->where('own.member_table', $table)
+                        ->where('took.member_table', $table)
+                        ->where('sys.is_system', true);
+                });
+            }
+        }
+
         // deleted on its own: no other record's deletion took it (it comes back with that one)
-        if (DeletionLedger::available($query->getModel()->getConnection())) {
-            $ledger = DeletionLedger::TABLE;
+        if ($ledger !== null) {
             $query->whereNotExists(function (QueryBuilder $taken) use ($ledger, $table): void {
                 $taken->selectRaw('1')->from($ledger)
                     ->whereColumn("{$ledger}.member_id", "{$table}.record_id")

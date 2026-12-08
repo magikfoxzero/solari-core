@@ -398,7 +398,7 @@ final class AccountExistenceIndistinguishabilityTest extends PropertyTestCase
                             // an anonymous request: the test app keeps the admin's guard from the request
                             // before (a fresh request in production has no user; with one, PartitionScope
                             // would deny the account's lookup)
-                            $this->app['auth']->forgetGuards();
+                            $this->forgetGuards();
                             // an address of its own for every run: confirm-change is behind
                             // EmailRateLimitMiddleware, per address and path, at most 100 a minute
                             // whatever the config asks; deep mode's ~100 confirmations from one

@@ -737,12 +737,12 @@ abstract class MiniAppBase extends PluginBase
             } elseif (isset($columns[$field])) {
                 // A boolean column is compared with a boolean: the query string's `?is_public=true`
                 // compared as the text 'true', which MySQL converts to 0 - the list returned the
-                // PRIVATE records (SQLite matched nothing). A value that is not a boolean matches
-                // nothing.
+                // PRIVATE records (SQLite matched nothing). Read as every boolean list filter is
+                // (BooleanFilter): a value that is not a boolean has made the query match nothing.
                 if (in_array($casts[$field] ?? null, ['bool', 'boolean'], true)) {
-                    $value = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+                    $value = \NewSolari\Core\Support\BooleanFilter::wanted($query, $value);
                     if ($value === null) {
-                        $query->whereRaw('1 = 0');
+                        // the scalar named no boolean (non-scalars were skipped above)
 
                         continue;
                     }
@@ -773,7 +773,7 @@ abstract class MiniAppBase extends PluginBase
         if ($value === null || is_bool($value)) {
             return $value;
         }
-        $flag = is_scalar($value) ? filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) : null;
+        $flag = \NewSolari\Core\Support\BooleanFilter::parse($value); // the list filters' one reading
         if ($flag === null) {
             throw \Illuminate\Validation\ValidationException::withMessages([$name => "The {$name} filter must be true or false."]);
         }
