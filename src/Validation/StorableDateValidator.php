@@ -2,6 +2,7 @@
 
 namespace NewSolari\Core\Validation;
 
+use Brick\Math\BigDecimal;
 use DateTimeImmutable;
 use DateTimeInterface;
 use DateTimeZone;
@@ -31,6 +32,23 @@ use Illuminate\Validation\Validator;
  * reads it, and both its wall clock (what a 'date' cast keeps) and its instant in the app
  * timezone (what a 'datetime' cast stores) must be in year 9999 or earlier. A five-digit year
  * before a '/' is refused as one before a '-' ('99999/12/31' was stored as 2031-09-12).
+ *
+ * A number is no date (REVIEW8-SRC-B, 2026-12-12). Laravel's rule reads one as a Ymd date
+ * (strtotime() and date_parse() make 20261210 and '20261210' 10 December 2026), but every reader
+ * of a date in the apps takes a number as a unix time: the date casts (HasAttributes::asDateTime(),
+ * which StoresDatesInAppTimezone::calendarDateAsWritten() and fromDateTime() call) and
+ * AppTime::instant(). So {"due_date": 20261210} passed and was stored as 1970-08-23 (tasks'
+ * due dates, invoices' issue, due and payment dates, people's birth and death dates). `date` now
+ * refuses what is_numeric() takes, the casts' own test: an int, a float, digits with blanks
+ * around them. A sign or a fraction ('+20261210', '-20261210', '20261210.5') the rule refused
+ * already. '@1733788800' is not a number: the rule and the casts both read it as that unix time,
+ * so it passes, its year bounded as any other's. Digits with a time ('20261210T1000') are no number
+ * either, and the casts parse them as the rule does. Nothing sends a number on purpose: the SPA
+ * sends its date inputs' text, toDateInput(), localDateString() or ISO 8601, the functional tests
+ * Y-m-d or 'Y-m-d H:i:s', no module reads a `date` field as a number. Events and event-planning
+ * refused numbers per request already (date_format:Y-m-d); bottles read them as Ymd dates
+ * (BottleContentController::validatedDate()), which this rule now refuses first
+ * (DateSentAsANumberIsRefusedTest; invoices' InvoiceDatesSentAsNumbersAreRefusedTest).
  */
 class StorableDateValidator extends Validator
 {
@@ -43,7 +61,8 @@ class StorableDateValidator extends Validator
      */
     public function validateDate($attribute, $value): bool
     {
-        return parent::validateDate($attribute, $value) && self::yearIsStorable($value);
+        // a number is a unix time to the casts and a Ymd date to Laravel's rule: no date (see above)
+        return ! is_numeric($value) && parent::validateDate($attribute, $value) && self::yearIsStorable($value);
     }
 
     /**
@@ -100,17 +119,33 @@ class StorableDateValidator extends Validator
         return is_float($value) && is_finite($value) ? self::shortestDecimal($value) : parent::trim($value);
     }
 
-    /** The shortest decimal text (at most 17 significant digits) that reads back as $value: '.' always (%H, not the locale's). */
+    /**
+     * The shortest decimal text (at most 17 significant digits) that reads back as $value: '.'
+     * always (%H, not the locale's). Of the decimal's two notations, the shorter, plain on a tie:
+     * 10.0 is '10' (%.1H wrote '1.0E+1' until 2026-12-12, MUT8-OTHER100) and 1e5 '100000', while a
+     * million stays '1.0E+6' and 5e-300 '5.0E-300' (ShortestDecimalTest).
+     */
     public static function shortestDecimal(float $value): string
     {
         for ($digits = 1; $digits < 17; $digits++) {
             $text = sprintf("%.{$digits}H", $value);
             if ((float) $text === $value) {
-                return $text;
+                return self::plainUnlessLonger($text);
             }
         }
 
-        return sprintf('%.17H', $value);
+        return self::plainUnlessLonger(sprintf('%.17H', $value));
+    }
+
+    /** %H text in plain notation ('1.0E+1' is '10') unless that is longer ('1.0E+6'): the same decimal either way. */
+    private static function plainUnlessLonger(string $text): string
+    {
+        if (! str_contains($text, 'E')) {
+            return $text; // plain already ('-0', 'INF' and 'NAN' too)
+        }
+        $plain = (string) BigDecimal::of($text);
+
+        return strlen($plain) <= strlen($text) ? $plain : $text;
     }
 
     /** Whether $value (already a valid date) names a year MySQL's DATE/DATETIME can store. */
@@ -132,10 +167,11 @@ class StorableDateValidator extends Validator
             return false;
         }
 
-        // The date as PHP reads it, in the app timezone when the text names none (as the casts do):
+        // The date as PHP reads it, in the app timezone when the text names none (as AppTime does):
         // it holds every year date_parse() reports, and what 24:00, a leap second, a relative part
-        // or an offset make of it. A number is a unix time to the casts (HasAttributes::asDateTime),
-        // but the numbers Laravel's rule takes are Ymd dates, at most 99991231: 1973 at the latest.
+        // or an offset make of it. A number is a unix time to the casts (HasAttributes::asDateTime);
+        // validateDate() refuses numbers before this, and those Laravel's rule takes are Ymd dates,
+        // at most 99991231: read as a unix time, 1973 at the latest.
         try {
             $date = new DateTimeImmutable($text);
         } catch (Exception) {

@@ -163,12 +163,14 @@ class RecordShare extends BaseEntity
     // Helper methods
 
     /**
-     * Check if this share has expired.
-     * Uses explicit now() comparison for consistency with scopeActive.
+     * Check if this share has expired: from its expires_at instant on, as scopeActive() and every
+     * share query read it (they keep a share only while `expires_at > now()`). It said `<`, so at
+     * the instant itself every query had the share expired and canUserAccess() still live
+     * (MUT8-CORE, 2026-12-08; ShareExpiryInstantTest).
      */
     public function isExpired(): bool
     {
-        return $this->expires_at !== null && $this->expires_at < now();
+        return $this->expires_at !== null && $this->expires_at <= now();
     }
 
     /**

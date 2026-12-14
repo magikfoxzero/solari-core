@@ -71,6 +71,29 @@ class TokenRevocationTest extends TestCase
         $this->assertTrue(TokenRevocation::isRevoked('jti-2'));
     }
 
+    /**
+     * What a revocation hands the shared store is behaviour, whatever the store then does with it
+     * (MUT-8, 2026-12-12: "No equivalence on an injected collaborator's implementation"): every app
+     * that reads the key gets true, not merely a present key.
+     */
+    public function test_revoke_stores_true_for_every_app(): void
+    {
+        $this->bootAs('identityservice_cache_');
+        TokenRevocation::revoke('jti-put', 60);
+
+        $this->bootAs('notes_cache_');
+        $this->assertTrue(TokenRevocation::store()->get('jwt_revoked:jti-put'));
+    }
+
+    public function test_revoke_once_stores_true_for_every_app(): void
+    {
+        $this->bootAs('identityservice_cache_');
+        $this->assertTrue(TokenRevocation::revokeOnce('jti-add', 60));
+
+        $this->bootAs('notes_cache_');
+        $this->assertTrue(TokenRevocation::store()->get('jwt_revoked:jti-add'));
+    }
+
     public function test_an_app_defined_shared_store_is_kept(): void
     {
         config(['cache.stores.'.TokenRevocation::STORE => ['driver' => 'array', 'marker' => 1]]);

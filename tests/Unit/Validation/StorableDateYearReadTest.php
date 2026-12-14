@@ -60,4 +60,12 @@ class StorableDateYearReadTest extends TestCase
             $this->assertTrue(Validator::make(['d' => $value], ['d' => 'date'])->fails(), $case);
         }
     }
+
+    #[Test]
+    public function test_text_php_cannot_read_raises_no_year_question(): void
+    {
+        // nothing is stored from it: the date rule refuses it, and no year of it is too large
+        $this->assertTrue(StorableDateValidator::yearIsStorable('31/31/2026'));
+        $this->assertTrue(Validator::make(['d' => '31/31/2026'], ['d' => 'date'])->fails());
+    }
 }

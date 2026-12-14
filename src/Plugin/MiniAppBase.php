@@ -808,8 +808,8 @@ abstract class MiniAppBase extends PluginBase
     /**
      * Escape LIKE pattern special characters to prevent pattern injection.
      *
-     * Users could otherwise use % or _ to manipulate search behavior.
-     * This ensures the search term is treated as a literal string.
+     * The term then matches as written: the backslash is the LIKE escape on MySQL by default and on SQLite
+     * in every LIKE where clause (Database\LikeEscapingSQLiteGrammar; a whereRaw LIKE must name it itself).
      *
      * @param string $searchTerm The raw search term from user input
      * @return string The escaped search term safe for LIKE queries

@@ -24,10 +24,11 @@ use PHPUnit\Framework\Attributes\Test;
  * 'tomorrow', date objects in any zone, and numbers), around the end of year 9999 and elsewhere,
  * with times 24:00 and 23:59:60 (which PHP carries into the next day / minute):
  *
- *   it refuses exactly what Laravel's own date rule refuses, plus the dates whose year is 10000
- *   or later in some reading a model cast gives them: the year written, the wall clock in the
- *   value's own zone (a 'date' cast keeps it) and the instant in the app timezone (a 'datetime'
- *   cast and AppTime store that); a number is a unix time to the casts.
+ *   it refuses exactly what Laravel's own date rule refuses, plus every number (is_numeric():
+ *   Ymd digits included; a unix time to the casts, a Ymd date to Laravel's rule - REVIEW8-SRC-B,
+ *   2026-12-12), plus the dates whose year is 10000 or later in some reading a model cast gives
+ *   them: the year written, the wall clock in the value's own zone (a 'date' cast keeps it) and
+ *   the instant in the app timezone (a 'datetime' cast and AppTime store that).
  *
  * The oracle builds the date from the generated parts with DateTimeImmutable arithmetic (setDate,
  * setTime, modify), not by parsing the text, and is checked against PHP's parser away from the
@@ -184,8 +185,8 @@ class StorableDatePropertyTest extends PropertyTestCase
                 $label = self::show($value instanceof DateTimeInterface ? $value->format('Y-m-d H:i:s P').' (object)' : $value).' ('.$parts[5].')';
                 $laravel = $this->laravelAccepts($value);
                 $ours = Validator::make(['d' => $value], ['d' => 'date'])->passes();
-                if (! $laravel) {
-                    $this->assertFalse($ours, "$label: Laravel refuses it, ours accepted");
+                if (! $laravel || is_numeric($value)) {
+                    $this->assertFalse($ours, "$label: ".($laravel ? 'a number' : 'Laravel refuses it').', ours accepted');
 
                     return;
                 }
@@ -219,21 +220,30 @@ class StorableDatePropertyTest extends PropertyTestCase
         });
     }
 
+    /**
+     * A number is refused, as an int, a float or digits (REVIEW8-SRC-B, 2026-12-12): Laravel's rule
+     * reads the Ymd ones as dates (20261201 is 1 December 2026), the casts read every number as a
+     * unix time (1970-08-23), so what passed was stored as another date. It was judged here by the
+     * later of the two readings' years, which let 20261201 through.
+     */
     #[Test]
-    public function numbers_are_judged_as_the_unix_times_the_casts_read(): void
+    public function numbers_are_refused(): void
     {
-        $this->property(100)->forAll(Generators::elements([20261201, 99991231, 100000101, 19700101, 253402300799, 253402300800, 1, 0, -1, 2026, 20261201.0, 1.5]))
-            ->then(function (int|float $value): void {
-                $ours = Validator::make(['d' => $value], ['d' => 'date'])->passes();
-                if (! $this->laravelAccepts($value)) {
-                    $this->assertFalse($ours, self::show($value));
-
-                    return;
-                }
-                $asTime = (int) (new DateTimeImmutable('@'.(int) $value))->setTimezone(new DateTimeZone(self::STORE_ZONE))->format('Y');
-                $asText = (int) (new DateTimeImmutable((string) $value))->format('Y');
-                $this->assertSame(max($asTime, $asText) <= StorableDateValidator::MAX_YEAR, $ours, self::show($value));
-            });
+        $laravelTook = 0;
+        $this->property(100)->forAll(Generators::tuple(
+            Generators::elements([20261201, 99991231, 100000101, 19700101, 253402300799, 253402300800, 1, 0, -1, 2026, 20261201.0, 1.5]),
+            Generators::elements(['int|float', 'digits', 'blank-padded digits']),
+        ))->then(function (array $case) use (&$laravelTook): void {
+            [$number, $form] = $case;
+            $value = match ($form) {
+                'int|float' => $number,
+                'digits' => (string) $number,
+                default => ' '.$number.' ',
+            };
+            $laravelTook += $this->laravelAccepts($value) ? 1 : 0;
+            $this->assertTrue(Validator::make(['d' => $value], ['d' => 'date'])->fails(), self::show($value));
+        });
+        $this->assertGreaterThan(0, $laravelTook, "no generated number was one Laravel's rule takes");
     }
 
     // ------------------------------------------------------------------ regressions (found 2026-11-30)

@@ -22,6 +22,11 @@ class CoreServiceProvider extends ServiceProvider
             $this->mergeConfigFrom(__DIR__ . '/../config/' . $config . '.php', $config);
         }
 
+        // SQLite's LIKE has no escape character unless the clause names one, and every search
+        // escapes its term with a backslash (escapeLikePattern): each LIKE where clause names it
+        // there (Database\LikeEscapingSQLiteGrammar; MySQL's LIKE escape is the backslash already)
+        \Illuminate\Database\Connection::resolverFor('sqlite', static fn (\PDO|\Closure $pdo, string $database, string $prefix, array $config): Database\LikeEscapingSQLiteConnection => new Database\LikeEscapingSQLiteConnection($pdo, $database, $prefix, $config));
+
         self::defineSharedCacheStore();
         self::disableServedDisks();
 

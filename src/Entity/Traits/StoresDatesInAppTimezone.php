@@ -102,7 +102,7 @@ trait StoresDatesInAppTimezone
      * as it is. Neither step parses the date in the app timezone any more: that moved a day the
      * app timezone skipped to the next one (Pacific/Kiritimati went from 30 December 1994 to
      * 1 January 1995, so '1994-12-31' was stored as '1995-01-01 00:00:00'). A date-time object
-     * gives its own wall clock, offset-less 'Y-m-d[ H:i[:s]]' text is taken as written, anything
+     * gives its own wall clock, zone-less text naming its own day is taken as written, anything
      * else (offsets, 'tomorrow', timestamps) is read as before. Other attributes: unchanged.
      *
      * @param  string  $key
@@ -119,13 +119,8 @@ trait StoresDatesInAppTimezone
         $text = null;
         if ($value instanceof DateTimeInterface) {
             $text = $value->format($this->getDateFormat());
-        } elseif (is_string($value) && preg_match('/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$/', $value) === 1) {
-            // a wall clock with no zone is the same text in any zone: read it in one without DST
-            try {
-                $text = (new DateTimeImmutable($value, new DateTimeZone('UTC')))->format($this->getDateFormat());
-            } catch (\Exception) {
-                // not on the calendar ('2026-13-45'): left to asDateTime(), as before
-            }
+        } elseif (($written = self::wallClockAsWritten($value)) !== null) {
+            $text = $written->format($this->getDateFormat());
         }
 
         return new CalendarDateText($text ?? $this->asDateTime($value)->format($this->getDateFormat()));
@@ -156,17 +151,10 @@ trait StoresDatesInAppTimezone
         return parent::originalIsEquivalent($key);
     }
 
-    /** Offset-less 'Y-m-d[ H:i[:s]]' text (as calendarDateAsWritten() takes it) as the wall clock it names; else null. */
+    /** Zone-less text naming its own day (as calendarDateAsWritten() takes it) as the wall clock it names; else null. */
     private static function plainWallClock(mixed $value): ?string
     {
-        if (! is_string($value) || preg_match('/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$/', $value) !== 1) {
-            return null;
-        }
-        try {
-            return (new DateTimeImmutable($value, new DateTimeZone('UTC')))->format('Y-m-d H:i:s.u');
-        } catch (\Exception) {
-            return null; // not on the calendar: Eloquent's check
-        }
+        return self::wallClockAsWritten($value)?->format('Y-m-d H:i:s.u');
     }
 
     /**
@@ -180,11 +168,10 @@ trait StoresDatesInAppTimezone
     protected function asDate($value)
     {
         $date = parent::asDate($value);
-        if (is_string($value)
-            && preg_match('/^(\d{4}-\d{2}-\d{2})(?:$|[ T])/', $value, $m) === 1
-            && $date->format('Y-m-d') !== $m[1]) {
+        $day = self::dayAsWritten($value);
+        if ($day !== null && $date->format('Y-m-d') !== $day) {
             // null only from a non-strict factory that cannot read it: the parent's date then
-            $utcDay = Date::createFromFormat('!Y-m-d', $m[1], 'UTC');
+            $utcDay = Date::createFromFormat('!Y-m-d', $day, 'UTC');
             if ($utcDay !== null) {
                 return $utcDay;
             }
@@ -213,5 +200,40 @@ trait StoresDatesInAppTimezone
         }
 
         return array_replace(parent::addCastAttributesToArray($attributes, $mutatedAttributes), $calendarDates);
+    }
+
+    /**
+     * Zone-less text that names its own day ('1994-12-31', 'Sat 1994-12-31', '1994-12-31 12:00 pm') as the
+     * wall clock it names, read in UTC, a zone without skipped days or DST gaps: the same wall clock as in
+     * any zone where it exists, and the one written where it does not (read in Pacific/Kiritimati,
+     * 'Sat 1994-12-31' was 1 January 1995). Null for anything else: text with a zone or offset (read in
+     * its own), text relative to now ('tomorrow': the app timezone's), a number (a timestamp to
+     * Eloquent, '20261201' too), text that is no date ('2026-13-45') and values that are not text.
+     */
+    private static function wallClockAsWritten(mixed $value): ?DateTimeImmutable
+    {
+        if (! is_string($value) || is_numeric($value)) {
+            return null;
+        }
+        $parts = date_parse($value);
+        if ($parts['error_count'] !== 0 || $parts['year'] === false || isset($parts['zone_type'])) {
+            return null;
+        }
+
+        return new DateTimeImmutable($value, new DateTimeZone('UTC'));
+    }
+
+    /**
+     * The calendar date stored text spells: the plain date it starts with, zone or no zone
+     * ('1994-12-31 00:00:00 Pacific/Kiritimati' is 31 December, a day that zone skipped), else the
+     * day of wallClockAsWritten() ('Sat 1994-12-31'); null for anything else.
+     */
+    private static function dayAsWritten(mixed $value): ?string
+    {
+        if (is_string($value) && preg_match('/^(\d{4}-\d{2}-\d{2})(?:$|[ T])/', $value, $m) === 1) {
+            return $m[1];
+        }
+
+        return self::wallClockAsWritten($value)?->format('Y-m-d');
     }
 }

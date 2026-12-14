@@ -496,7 +496,7 @@ trait MiniAppControllerTrait
 
     /**
      * Escape special characters for SQL LIKE patterns.
-     * Prevents LIKE pattern injection attacks.
+     * Prevents LIKE pattern injection; on SQLite too, as MiniAppBase::escapeLikePattern() says.
      */
     protected function escapeLikePattern(string $value): string
     {

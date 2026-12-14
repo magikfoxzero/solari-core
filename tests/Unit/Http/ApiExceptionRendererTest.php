@@ -2,12 +2,15 @@
 
 namespace NewSolari\Core\Tests\Unit\Http;
 
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Contracts\Foundation\MaintenanceMode as MaintenanceModeContract;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use NewSolari\Core\Http\ApiExceptionRenderer;
 use NewSolari\Core\Security\MaintenanceMode;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
@@ -19,7 +22,8 @@ use Tests\TestCase;
  *    that expects JSON; only a request that is neither keeps the framework's rendering;
  *  - a validation error's `result` is the first non-empty message at the head of a field's list
  *    (a field whose messages are empty or not a list is skipped), `message` the framework's
- *    summary;
+ *    summary; one with a response of its own is left to the handler, which returns that response;
+ *  - an authorization error says its status (else 403) and its message (else the status text);
  *  - only a 503 while the app is down for maintenance carries `maintenance` and `retry_after`
  *    (the exception's Retry-After, else MaintenanceMode's default).
  */
@@ -122,6 +126,36 @@ class ApiExceptionRendererTest extends TestCase
 
         $this->assertSame('The size must be an integer.', $json['result']);
         $this->assertSame(['title' => ['first' => 'The title is odd.'], 'size' => ['The size must be an integer.']], $json['errors']);
+    }
+
+    #[Test]
+    public function test_a_validation_error_with_a_response_of_its_own_keeps_it(): void
+    {
+        $e = new ValidationException(Validator::make([], []), new JsonResponse(['own' => true], 422));
+
+        $this->assertNull(ApiExceptionRenderer::render($e, self::request()), 'the handler returns its response as it is');
+    }
+
+    /** @return array<string, array{0: AuthorizationException, 1: int, 2: string}> */
+    public static function authorizationErrors(): array
+    {
+        return [
+            'neither status nor message' => [new AuthorizationException(''), 403, 'Forbidden'],
+            'a message' => [new AuthorizationException('Not your note'), 403, 'Not your note'],
+            'a status of its own' => [(new AuthorizationException('Not your note'))->withStatus(404), 404, 'Not your note'],
+        ];
+    }
+
+    /** The handler maps an AuthorizationException to an HTTP exception first; a direct call gets here. */
+    #[Test]
+    #[DataProvider('authorizationErrors')]
+    public function test_an_authorization_error_says_its_status_or_403_and_its_message_or_the_status_text(AuthorizationException $e, int $status, string $result): void
+    {
+        $this->assertSame(
+            ['value' => false, 'result' => $result, 'code' => $status, 'message' => $result],
+            self::rendered($e),
+        );
+        $this->assertSame($status, ApiExceptionRenderer::render($e, self::request())?->getStatusCode());
     }
 
     #[Test]

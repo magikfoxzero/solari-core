@@ -139,14 +139,6 @@ class AuthenticationMiddleware implements \Illuminate\Contracts\Auth\Middleware\
             return $next($request);
         }
 
-        // Check for rate limiting on authentication endpoints (atomic check + increment)
-        if ($this->isAuthenticationEndpoint($request)) {
-            if ($this->checkAndIncrementRateLimit($request)) {
-                return $this->fail('Authentication failed: Too many attempts. Please try again later.', 429)
-                    ->header('Retry-After', '60');
-            }
-        }
-
         // FE-CRIT-001: Check for JWT token in Bearer header first, then httpOnly cookie.
         // Bearer takes priority because Android WebView can retain stale httpOnly cookies
         // after logout/re-login, even when withCredentials=false is set. The Bearer token
@@ -160,11 +152,8 @@ class AuthenticationMiddleware implements \Illuminate\Contracts\Auth\Middleware\
             return $this->authenticateBearer($request, $next, $jwtToken, $headerPartitionId);
         }
 
-        // Increment failed attempt counter for rate limiting
-        if ($this->isAuthenticationEndpoint($request)) {
-            $this->incrementAuthAttempts($request);
-        }
-
+        // No sign-in counter here: no sign-in route passes this middleware, and identity's route
+        // throttles (auth-login, auth-refresh) limit sign-in and token refresh per address
         return $this->fail('Authentication failed: Invalid credentials', 401);
     }
 
@@ -649,82 +638,6 @@ class AuthenticationMiddleware implements \Illuminate\Contracts\Auth\Middleware\
     }
 
     /**
-     * Check if the request is for an authentication endpoint.
-     */
-    private function isAuthenticationEndpoint(Request $request): bool
-    {
-        $authEndpoints = [
-            '/api/auth/login',
-            '/api/auth/refresh',
-        ];
-
-        foreach ($authEndpoints as $endpoint) {
-            if ($request->is($endpoint)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Check if rate limit exceeded and increment counter atomically.
-     * Returns true if rate limit exceeded, false otherwise.
-     *
-     * @return bool True if rate limit exceeded
-     */
-    private function checkAndIncrementRateLimit(Request $request): bool
-    {
-        $rateLimitKey = 'auth_attempts_'.$request->ip();
-        $maxAttempts = 5;
-
-        // Set TTL atomically on first creation, then increment
-        // Using Cache::add (no-op if key exists) avoids the race where
-        // Cache::put after increment resets concurrent increments to 1
-        Cache::add($rateLimitKey, 0, 60);
-        $attempts = Cache::increment($rateLimitKey);
-
-        if ($attempts > $maxAttempts) {
-            Log::warning('Rate limit exceeded for authentication', [
-                'ip' => $request->ip(),
-                'attempts' => $attempts,
-                'path' => $request->path(),
-                'timestamp' => now()->toDateTimeString(),
-            ]);
-
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * Log failed authentication attempt (for auditing without incrementing counter).
-     */
-    private function logFailedAuthAttempt(Request $request): void
-    {
-        $rateLimitKey = 'auth_attempts_'.$request->ip();
-        $attempts = Cache::get($rateLimitKey, 0);
-
-        Log::warning('Failed authentication attempt', [
-            'ip' => $request->ip(),
-            'attempts' => $attempts,
-            'path' => $request->path(),
-            'timestamp' => now()->toDateTimeString(),
-        ]);
-    }
-
-    /**
-     * @deprecated Use checkAndIncrementRateLimit() instead
-     * Increment the authentication attempt counter for rate limiting.
-     */
-    private function incrementAuthAttempts(Request $request): void
-    {
-        // For backward compatibility, just log - rate limiting is now handled atomically
-        $this->logFailedAuthAttempt($request);
-    }
-
-    /**
      * Count one failed token validation for the client IP; returns the count in the window.
      */
     private function incrementTokenValidationAttempts(Request $request): int
@@ -1128,8 +1041,16 @@ class AuthenticationMiddleware implements \Illuminate\Contracts\Auth\Middleware\
             return null;
         }
 
-        $raw = file_get_contents($path);
+        // A file removed or replaced since file_exists() (another request removing a tampered one)
+        // or otherwise unreadable is a miss: the set is fetched again, and no keys still refuse
+        try {
+            $raw = file_get_contents($path);
+        } catch (\ErrorException) {
+            $raw = false;
+        }
         if ($raw === false) {
+            Log::warning('OIDC: Disk JWKS cache unreadable, fetching the keys again');
+
             return null;
         }
 
@@ -1191,12 +1112,18 @@ class AuthenticationMiddleware implements \Illuminate\Contracts\Auth\Middleware\
             'cached_at' => now()->toIso8601String(),
         ]);
 
-        $dir = storage_path('framework/cache');
-        if (! is_dir($dir)) {
-            @mkdir($dir, 0755, true);
-        }
+        // A cache that cannot be written is no cache: the keys were just fetched from the
+        // endpoint and are used (decided 2026-12-12)
+        try {
+            $dir = storage_path('framework/cache');
+            if (! is_dir($dir)) {
+                @mkdir($dir, 0755, true);
+            }
 
-        file_put_contents(storage_path('framework/cache/jwks.json'), $envelope, LOCK_EX);
+            file_put_contents(storage_path('framework/cache/jwks.json'), $envelope, LOCK_EX);
+        } catch (\ErrorException $e) {
+            Log::warning('OIDC: Disk JWKS cache could not be written, the fetched keys are used', ['error' => $e->getMessage()]);
+        }
     }
 
     /**

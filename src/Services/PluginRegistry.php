@@ -263,10 +263,17 @@ class PluginRegistry
     }
 
     /**
-     * Resolve the full dependency chain for a plugin (including transitive dependencies).
+     * Resolve the full dependency chain for a plugin (including transitive dependencies), each
+     * plugin once, every one after its own dependencies.
      *
-     * @param  list<string>|null  $visited  Pass by reference to track across parallel branches
+     * $visited is the path walked down to $pluginId (the plugins above it): a plugin met again on
+     * its own path is a cycle. A finished dependency leaves the path, so one that two branches share
+     * (a diamond: top -> left -> floor, top -> right -> floor) is no cycle. It used to stay on it,
+     * so a diamond threw "Circular dependency detected: top -> left -> floor -> right -> floor" and
+     * the app could not be enabled (MUT8-ID / MUT8-CORE, 2026-12-08; PluginDependencyDiamondTest).
      *
+     * @param  list<string>|null  $visited  The path so far, by reference (empty again when the walk ends)
+     * @param-out  list<string>  $visited
      * @return list<string>
      * @throws \RuntimeException if circular dependency detected
      */
@@ -288,15 +295,20 @@ class PluginRegistry
         $dependencies = $this->getDependencies($pluginId);
 
         foreach ($dependencies as $depId) {
-            // Recursively resolve dependencies (visited is passed by reference)
-            $transitiveDeps = $this->resolveDependencyChain($depId, $visited);
-            $allDependencies = array_merge($allDependencies, $transitiveDeps);
+            // Its own dependencies first, each once, then the dependency itself
+            foreach ($this->resolveDependencyChain($depId, $visited) as $transitiveDep) {
+                if (! in_array($transitiveDep, $allDependencies)) {
+                    $allDependencies[] = $transitiveDep;
+                }
+            }
 
-            // Add this dependency if not already in list
             if (! in_array($depId, $allDependencies)) {
                 $allDependencies[] = $depId;
             }
         }
+
+        // Done with this plugin: it leaves the path
+        array_pop($visited);
 
         return $allDependencies;
     }
