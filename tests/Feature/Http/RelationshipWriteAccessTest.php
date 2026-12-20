@@ -160,10 +160,10 @@ class RelationshipWriteAccessTest extends TestCase
     private function blocknoteMadePrivate(string $marker): array
     {
         $plugin = new BlockNotePlugin;
-        $genesis = $plugin->createGenesisBlock(['title' => 'Genesis', 'content' => 'genesis', 'chain_type' => 'user'], $this->owner);
-        $block = $plugin->createBlockInChain([
+        $plugin->createGenesisBlock(['title' => 'Genesis', 'content' => 'genesis', 'chain_type' => 'user'], $this->owner);
+        $block = $plugin->createBlockNote([
             'title' => $marker, 'content' => "{$marker}-public-draft", 'chain_type' => 'user', 'is_public' => true,
-        ], $this->owner, $genesis);
+        ], $this->owner);
 
         $response = $this->as($this->owner)->putJson("/api/blocknotes/{$block->record_id}", ['content' => 'now private', 'is_public' => false]);
         $response->assertStatus(200);

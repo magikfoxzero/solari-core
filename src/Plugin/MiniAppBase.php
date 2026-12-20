@@ -421,8 +421,20 @@ abstract class MiniAppBase extends PluginBase
             // Validate data
             $validatedData = $this->validateData($data, 'update', $user, $entity);
 
-            // Update the entity
-            $result = $entity->updateWithValidation($validatedData);
+            // Update the entity under its row's lock: the locking read, the check and the write in ONE
+            // transaction (a savepoint inside the caller's; a FOR UPDATE under autocommit ends with its
+            // statement). A record purged or soft-deleted since the caller read it is refused, nothing
+            // written (DECISIONS-8C, owner 2026-12-13; verification/tla/updatedelete). The lock is taken
+            // where the write took its own, right before it, so no caller's lock order changes (folders'
+            // lockHierarchy locks the partition's folders before it writes one: an earlier row lock
+            // would take them the other way round).
+            $result = DB::transaction(static function () use ($entity, $validatedData): bool {
+                if ($entity->lockIfLive() === null) {
+                    throw new \NewSolari\Core\Entity\RecordGoneException('Item not found');
+                }
+
+                return $entity->updateWithValidation($validatedData);
+            });
 
             Log::info('Data item updated', [
                 'plugin' => $this->getId(),

@@ -12,6 +12,7 @@ use NewSolari\Core\Deletion\DeletedType;
 use NewSolari\Core\Deletion\RecentlyDeleted;
 use NewSolari\Core\Entity\Traits\HasHierarchy;
 use NewSolari\Core\Entity\Traits\Shareable;
+use NewSolari\Core\Entity\Traits\SoftDeletes;
 use NewSolari\Core\Tests\Support\ContractUser;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -35,6 +36,10 @@ class PublicStaticsAnswerDirectCallsTest extends TestCase
             'RecentlyDeleted::query(): the deleted records of the partition' => ['queryCalledFromOutside', [true, 'p-a']],
             'HasHierarchy::bootHasHierarchy(), on a model: its saving listener' => ['bootHasHierarchyCalledOnAModel', 1],
             'Shareable::bootShareable(), on a model: its deleting listener' => ['bootShareableCalledOnAModel', 1],
+            // core's SoftDeletes, a mutation target since 2026-12-19 (lane D8C-D-TAIL)
+            'SoftDeletes::bootSoftDeletes(), on a model: its notDeleted scope' => ['bootSoftDeletesCalledOnAModel', true],
+            'SoftDeletes::restoring(), on a model: its listener' => ['restoringCalledOnAModel', 1],
+            'SoftDeletes::restored(), on a model: its listener' => ['restoredCalledOnAModel', 1],
         ];
     }
 
@@ -89,6 +94,39 @@ class PublicStaticsAnswerDirectCallsTest extends TestCase
         return count(Event::getListeners($event)) - $before;
     }
 
+    /** Whether one more call of the boot method put a new notDeleted scope in place (the model has booted already). */
+    private function bootSoftDeletesCalledOnAModel(): bool
+    {
+        $probe = new DirectCallSoftDeleteProbe;
+        $before = DirectCallSoftDeleteProbe::getGlobalScope('notDeleted');
+        $probe->bootSoftDeletes();
+        $after = DirectCallSoftDeleteProbe::getGlobalScope('notDeleted');
+
+        return $before !== null && $after !== null && $after !== $before;
+    }
+
+    /** How many restoring listeners registering one through a model adds. */
+    private function restoringCalledOnAModel(): int
+    {
+        $probe = new DirectCallSoftDeleteProbe;
+        $event = 'eloquent.restoring: '.DirectCallSoftDeleteProbe::class;
+        $before = count(Event::getListeners($event));
+        $probe->restoring(static function (): void {});
+
+        return count(Event::getListeners($event)) - $before;
+    }
+
+    /** How many restored listeners registering one through a model adds. */
+    private function restoredCalledOnAModel(): int
+    {
+        $probe = new DirectCallSoftDeleteProbe;
+        $event = 'eloquent.restored: '.DirectCallSoftDeleteProbe::class;
+        $before = count(Event::getListeners($event));
+        $probe->restored(static function (): void {});
+
+        return count(Event::getListeners($event)) - $before;
+    }
+
     private function notesType(): DeletedType
     {
         $type = RecentlyDeleted::types()['notes'] ?? null;
@@ -117,4 +155,12 @@ final class DirectCallShareProbe extends Model
     use Shareable;
 
     protected $table = 'direct_call_share_probes';
+}
+
+/** A model with SoftDeletes, never saved: the boot method's and the event registrars' direct calls. */
+final class DirectCallSoftDeleteProbe extends Model
+{
+    use SoftDeletes;
+
+    protected $table = 'direct_call_soft_delete_probes';
 }

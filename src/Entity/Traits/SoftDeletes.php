@@ -163,6 +163,54 @@ trait SoftDeletes
     }
 
     /**
+     * This record's row as it is stored now, or null when it is gone: no row (purged) or soft-deleted.
+     * For the re-read after an update's write (DECISIONS-8C, owner 2026-12-13: an update that loses a
+     * race with a delete answers 404; d8c-d/HELPER.md, verification/tla/updatedelete).
+     *
+     * @param  list<string>  $with
+     * @return static|null
+     */
+    public function freshIfLive(array $with = []): ?static
+    {
+        return $this->rowIfLive($with, false);
+    }
+
+    /**
+     * freshIfLive(), read FOR UPDATE: for the transaction that writes, before it writes, so that an
+     * update which lost the race with a delete stores nothing. A method of its own, not a flag: a
+     * `true` at every call site would be a mutant that SQLite (no lock clause) cannot see. On SQLite it
+     * takes the database's write lock first (WriteLock::takeFirst()), so that, as the first statement of
+     * its transaction, what the transaction reads stays current until it commits (REVIEW8C-D F1).
+     *
+     * @param  list<string>  $with
+     * @return static|null
+     */
+    public function lockIfLive(array $with = []): ?static
+    {
+        \NewSolari\Core\Database\WriteLock::takeFirst($this);
+
+        return $this->rowIfLive($with, true);
+    }
+
+    /**
+     * The one check of "gone". Read by the primary key without the global scopes, as fresh() (the
+     * partition and notDeleted scopes would hide the row this decides on), on the write connection
+     * (lock() picks it too; SQLite compiles no lock clause and its read takes no lock, so lockIfLive()
+     * takes the database's write lock first). A new instance with $with loaded: $this is not changed.
+     *
+     * @param  list<string>  $with
+     * @return static|null
+     */
+    private function rowIfLive(array $with, bool $lock): ?static
+    {
+        $row = $lock
+            ? $this->newQueryWithoutScopes()->whereKey($this->getKey())->with($with)->lockForUpdate()->first()
+            : $this->fresh($with);
+
+        return $row !== null && ! $row->trashed() ? $row : null;
+    }
+
+    /**
      * Include soft deleted records in the query.
      *
      * @param  Builder<static>  $query

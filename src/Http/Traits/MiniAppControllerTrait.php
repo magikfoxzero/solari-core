@@ -3,6 +3,7 @@
 namespace NewSolari\Core\Http\Traits;
 
 use NewSolari\Core\Constants\ApiConstants;
+use NewSolari\Core\Entity\RecordGoneException;
 use NewSolari\Core\Support\MalformedDataException;
 use NewSolari\Core\Support\Pagination;
 use Illuminate\Database\Eloquent\Builder;
@@ -419,9 +420,11 @@ trait MiniAppControllerTrait
             $pluginName = strtolower($plugin->getName());
             $itemKey = $this->getSingularForm($pluginName);
 
-            // fresh() is null when the row went away during the request (deleted by another
-            // request): `fresh()->toArray()` was a TypeError, a 500. It is gone: 404.
-            $fresh = $item->fresh();
+            // Gone since the write (another request purged or soft-deleted it): 404, as an item
+            // missing at the start. fresh() found a soft-deleted row (it drops the global scopes) and
+            // answered 200 with it; `fresh()->toArray()` on a purged one was a TypeError, a 500
+            // (DECISIONS-8C, owner 2026-12-13).
+            $fresh = $item->freshIfLive();
             if ($fresh === null) {
                 return $this->errorResponse('Item not found', 404);
             }
@@ -437,6 +440,10 @@ trait MiniAppControllerTrait
             return $this->errorResponse($errorMessage, 422, ['errors' => $e->errors()]);
         } catch (MalformedDataException $e) {
             throw $e; // an HTTP exception too, but the handler logs its 502/500 and renders its 422's errors
+        } catch (RecordGoneException) {
+            // deleted before the write (MiniAppBase::updateDataItem() refused it under the row lock,
+            // nothing written): this action's own 404, not the handler's rendering of it
+            return $this->errorResponse('Item not found', 404);
         } catch (HttpExceptionInterface $e) {
             // a refusal from the plugin (AccessDeniedHttpException) or from getAuthenticatedUser():
             // the handler renders it (ApiExceptionRenderer: its status, headers and message)
