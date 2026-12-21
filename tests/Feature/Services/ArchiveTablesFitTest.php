@@ -2,11 +2,13 @@
 
 namespace NewSolari\Core\Tests\Feature\Services;
 
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
+
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use NewSolari\Core\Support\ArrayShape;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use PHPUnit\Framework\Attributes\Test;
 use Tests\TestCase;
 
@@ -32,11 +34,9 @@ use Tests\TestCase;
  */
 class ArchiveTablesFitTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabaseWithProbeTables;
 
     private const METADATA = ['archive_id', 'original_record_id', 'archived_at', 'archived_by'];
-
-    private const PROBES = ['fit_probe_bad', 'fit_probe_good'];
 
     /**
      * Problems known today, each owned by another engineer or the module's owner (reported): the
@@ -48,13 +48,70 @@ class ArchiveTablesFitTest extends TestCase
     private const KNOWN = [
     ];
 
-    protected function tearDown(): void
+    /** The probe tables, for the test of the check only (the first test lists every table). */
+    protected function probeTables(): array
     {
-        foreach (self::PROBES as $table) {
-            Schema::dropIfExists($table.'_archive');
-            Schema::dropIfExists($table);
+        if ($this->name() !== 'test_the_check_reports_each_kind_of_misfit') {
+            return [];
         }
-        parent::tearDown();
+
+        return [
+            'fit_probe_bad' => function (Blueprint $t): void {
+                $t->string('record_id', 36)->primary();
+                $t->string('kept', 36);
+                $t->string('dropped')->nullable();
+                $t->string('maybe', 36)->nullable();
+                $t->bigInteger('big');
+                $t->unsignedInteger('counter');
+                $t->string('label', 200);
+                $t->text('body');
+                $t->decimal('amount', 12, 2);
+                $t->boolean('deleted')->default(false);
+            },
+            'fit_probe_bad_archive' => function (Blueprint $t): void {
+                $t->bigIncrements('archive_id');
+                $t->string('original_record_id', 36);
+                $t->string('kept', 36);
+                $t->string('maybe', 36);
+                $t->integer('big');
+                $t->integer('counter');
+                $t->string('label', 50);
+                $t->string('body');
+                $t->decimal('amount', 10, 2);
+                $t->string('own_required', 36);
+                $t->string('own_defaulted')->default('x');
+                $t->string('own_nullable')->nullable();
+                $t->boolean('deleted')->default(false);
+                $t->timestamp('archived_at')->useCurrent();
+                $t->string('archived_by', 64)->default('system-archive-daemon');
+            },
+            'fit_probe_good' => function (Blueprint $t): void {
+                $t->string('record_id', 36)->primary();
+                $t->string('name', 36);
+                $t->integer('count');
+                $t->unsignedInteger('counter');
+                $t->string('label', 200)->nullable();
+                $t->json('meta')->nullable();
+                $t->timestamp('seen_at')->nullable();
+                $t->decimal('amount', 10, 2);
+                $t->boolean('deleted')->default(false);
+            },
+            'fit_probe_good_archive' => function (Blueprint $t): void {
+                $t->bigIncrements('archive_id');
+                $t->string('original_record_id', 36);
+                $t->string('name')->nullable();
+                $t->bigInteger('count');
+                $t->bigInteger('counter');
+                $t->text('label')->nullable();
+                $t->longText('meta')->nullable();
+                $t->dateTime('seen_at')->nullable();
+                $t->decimal('amount', 14, 4);
+                $t->string('own_nullable')->nullable();
+                $t->boolean('deleted')->default(false);
+                $t->timestamp('archived_at')->useCurrent();
+                $t->string('archived_by', 64)->default('system-archive-daemon');
+            },
+        ];
     }
 
     #[Test]
@@ -96,67 +153,11 @@ class ArchiveTablesFitTest extends TestCase
 
     /**
      * The check itself: probe tables with one misfit of each kind are reported, each exactly once,
-     * and an archive wider than its table in every way is not.
+     * and an archive wider than its table in every way is not (the tables: probeTables()).
      */
     #[Test]
     public function test_the_check_reports_each_kind_of_misfit(): void
     {
-        Schema::create('fit_probe_bad', function (Blueprint $t): void {
-            $t->string('record_id', 36)->primary();
-            $t->string('kept', 36);
-            $t->string('dropped')->nullable();
-            $t->string('maybe', 36)->nullable();
-            $t->bigInteger('big');
-            $t->unsignedInteger('counter');
-            $t->string('label', 200);
-            $t->text('body');
-            $t->decimal('amount', 12, 2);
-            $t->boolean('deleted')->default(false);
-        });
-        Schema::create('fit_probe_bad_archive', function (Blueprint $t): void {
-            $t->bigIncrements('archive_id');
-            $t->string('original_record_id', 36);
-            $t->string('kept', 36);
-            $t->string('maybe', 36);
-            $t->integer('big');
-            $t->integer('counter');
-            $t->string('label', 50);
-            $t->string('body');
-            $t->decimal('amount', 10, 2);
-            $t->string('own_required', 36);
-            $t->string('own_defaulted')->default('x');
-            $t->string('own_nullable')->nullable();
-            $t->boolean('deleted')->default(false);
-            $t->timestamp('archived_at')->useCurrent();
-            $t->string('archived_by', 64)->default('system-archive-daemon');
-        });
-        Schema::create('fit_probe_good', function (Blueprint $t): void {
-            $t->string('record_id', 36)->primary();
-            $t->string('name', 36);
-            $t->integer('count');
-            $t->unsignedInteger('counter');
-            $t->string('label', 200)->nullable();
-            $t->json('meta')->nullable();
-            $t->timestamp('seen_at')->nullable();
-            $t->decimal('amount', 10, 2);
-            $t->boolean('deleted')->default(false);
-        });
-        Schema::create('fit_probe_good_archive', function (Blueprint $t): void {
-            $t->bigIncrements('archive_id');
-            $t->string('original_record_id', 36);
-            $t->string('name')->nullable();
-            $t->bigInteger('count');
-            $t->bigInteger('counter');
-            $t->text('label')->nullable();
-            $t->longText('meta')->nullable();
-            $t->dateTime('seen_at')->nullable();
-            $t->decimal('amount', 14, 4);
-            $t->string('own_nullable')->nullable();
-            $t->boolean('deleted')->default(false);
-            $t->timestamp('archived_at')->useCurrent();
-            $t->string('archived_by', 64)->default('system-archive-daemon');
-        });
-
         $expected = [
             'fit_probe_bad_archive lacks dropped',
             'fit_probe_bad_archive.maybe is NOT NULL and fit_probe_bad.maybe is nullable',

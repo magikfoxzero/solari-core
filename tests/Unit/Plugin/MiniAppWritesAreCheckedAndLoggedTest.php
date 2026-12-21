@@ -4,18 +4,18 @@ namespace NewSolari\Core\Tests\Unit\Plugin;
 
 require_once __DIR__.'/../../Support/CapturesLogs.php';
 require_once __DIR__.'/../../Support/ContractUser.php';
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
 
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use NewSolari\Core\Entity\BaseEntity;
 use NewSolari\Core\Http\PartitionContext;
 use NewSolari\Core\Plugin\MiniAppBase;
 use NewSolari\Core\Tests\Support\CapturesLogs;
 use NewSolari\Core\Tests\Support\ContractUser;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Tests\TestCase;
 
@@ -31,13 +31,11 @@ use Tests\TestCase;
 class MiniAppWritesAreCheckedAndLoggedTest extends TestCase
 {
     use CapturesLogs;
-    use RefreshDatabase;
+    use RefreshDatabaseWithProbeTables;
 
-    protected function setUp(): void
+    protected function probeTables(): array
     {
-        parent::setUp();
-
-        Schema::create('write_probe_items', function (Blueprint $table) {
+        return ['write_probe_items' => function (Blueprint $table) {
             $table->string('record_id')->primary();
             $table->string('partition_id')->nullable();
             $table->string('name');
@@ -49,7 +47,12 @@ class MiniAppWritesAreCheckedAndLoggedTest extends TestCase
             $table->string('source_plugin')->nullable();
             $table->string('source_record_id')->nullable();
             $table->timestamps();
-        });
+        }];
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
 
         $request = Request::create('/api/write-probes', 'POST');
         $request->attributes->set(PartitionContext::ATTRIBUTE, 'p-a');

@@ -2,24 +2,26 @@
 
 namespace NewSolari\Core\Tests\Unit\Plugin;
 
+require_once __DIR__.'/../../Support/CapturesLogs.php';
 require_once __DIR__.'/../../Support/ContractUser.php';
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
-use Illuminate\Support\Facades\Schema;
 use NewSolari\Core\Entity\BaseEntity;
 use NewSolari\Core\Entity\RecordGoneException;
 use NewSolari\Core\Http\BaseController;
 use NewSolari\Core\Http\PartitionContext;
 use NewSolari\Core\Http\Traits\MiniAppControllerTrait;
 use NewSolari\Core\Plugin\MiniAppBase;
+use NewSolari\Core\Tests\Support\CapturesLogs;
 use NewSolari\Core\Tests\Support\ContractUser;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use Tests\TestCase;
 
 /**
@@ -41,24 +43,22 @@ use Tests\TestCase;
  */
 class MiniAppUpdateLosesToADeleteTest extends TestCase
 {
-    use RefreshDatabase {
-        beginDatabaseTransaction as private beginTestTransaction;
-    }
+    use CapturesLogs;
+    use RefreshDatabaseWithProbeTables;
 
     private const ID = 'race-item-1';
 
     private const TABLE = 'race_probe_items';
 
     /**
-     * The probe table is made before the test's transaction begins and dropped after it rolls back.
-     * MySQL commits the open transaction at any DDL (an implicit commit): made inside it, the test ran
-     * without one, and the backstop's refusal failed rolling back its savepoint ("SAVEPOINT trans2
-     * does not exist") - a fixture's artifact; under a request the savepoint is there.
+     * The probe table is made before the test's transaction begins and dropped after it rolls back
+     * (RefreshDatabaseWithProbeTables): made inside it, on MySQL (DDL commits implicitly) the test ran
+     * without one, and the backstop's refusal failed rolling back its savepoint ("SAVEPOINT trans2 does
+     * not exist") - a fixture's artifact; under a request the savepoint is there.
      */
-    public function beginDatabaseTransaction(): void
+    protected function probeTables(): array
     {
-        Schema::dropIfExists(self::TABLE);
-        Schema::create(self::TABLE, function (Blueprint $table) {
+        return [self::TABLE => function (Blueprint $table) {
             $table->string('record_id')->primary();
             $table->string('partition_id')->nullable();
             $table->string('parent_id')->nullable();
@@ -71,16 +71,7 @@ class MiniAppUpdateLosesToADeleteTest extends TestCase
             $table->string('source_plugin')->nullable();
             $table->string('source_record_id')->nullable();
             $table->timestamps();
-        });
-
-        // Registered before the transaction's own callback, so it runs first: RefreshDatabase's
-        // callback disconnects after its rollback (no schema call works then), and finds nothing
-        // left to roll back after this one.
-        $this->beforeApplicationDestroyed(static function (): void {
-            DB::connection()->rollBack(0);
-            Schema::dropIfExists(self::TABLE);
-        });
-        $this->beginTestTransaction();
+        }];
     }
 
     protected function setUp(): void
@@ -173,6 +164,56 @@ class MiniAppUpdateLosesToADeleteTest extends TestCase
         $this->plugin()->updateDataItem($item, ['name' => 'Late'], $this->owner());
     }
 
+    /** @return array<string, array{0: bool}> [purged (else soft-deleted)] */
+    public static function goneKinds(): array
+    {
+        return ['soft-deleted' => [false], 'purged' => [true]];
+    }
+
+    /**
+     * A record gone under the update is a normal outcome of the race (another request's delete came
+     * first), answered 404: logged at info, with the plugin, the record and the user, and not as the
+     * error 'Failed to update data item' it was (owner's decision of 2026-12-13, item 3: the
+     * RecordGoneException rethrown before the catch that logs).
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('goneKinds')]
+    public function test_an_update_refused_because_the_record_is_gone_is_logged_as_info_not_as_an_error(bool $purged): void
+    {
+        $item = $this->stored(self::ID);
+        $gone = DB::table('race_probe_items')->where('record_id', self::ID);
+        $purged ? $gone->delete() : $gone->update(['deleted' => true]);
+        $this->captureLogs();
+
+        try {
+            $this->plugin()->updateDataItem($item, ['name' => 'Late'], $this->owner());
+            $this->fail('the update of a gone record was not refused');
+        } catch (RecordGoneException) {
+        }
+
+        $this->assertSame([], $this->loggedMessages('error'), 'no error');
+        $this->assertSame(['Data item update refused: the item is gone'], $this->loggedMessages('info'));
+        $this->assertLoggedOnce('info', 'Data item update refused: the item is gone', [
+            'plugin' => 'race-probe-mini-app', 'entity_id' => self::ID, 'user_id' => 'u-owner',
+        ]);
+    }
+
+    public function test_any_other_failure_of_an_update_is_still_logged_as_an_error_and_rethrown(): void
+    {
+        $item = $this->stored(self::ID);
+        $this->captureLogs();
+
+        try {
+            $this->plugin()->updateDataItem($item, ['name' => str_repeat('x', 51)], $this->owner());
+            $this->fail('an invalid update was not refused');
+        } catch (\Illuminate\Validation\ValidationException) {
+        }
+
+        $this->assertLoggedOnce('error', 'Failed to update data item', [
+            'plugin' => 'race-probe-mini-app', 'entity_id' => self::ID, 'user_id' => 'u-owner',
+        ]);
+        $this->assertSame([], $this->loggedMessages('info'));
+    }
+
     /**
      * The locking read, the check and the write are ONE transaction, begun by updateDataItem() itself: a
      * FOR UPDATE under autocommit ends with its statement, and the delete could land before the write.
@@ -237,6 +278,7 @@ class MiniAppUpdateLosesToADeleteTest extends TestCase
     {
         $this->stored(self::ID);
         $this->deleteOnceOn('retrieved');
+        $this->captureLogs();
 
         $response = $this->updateAsOwner(['name' => 'Renamed']);
 
@@ -246,6 +288,7 @@ class MiniAppUpdateLosesToADeleteTest extends TestCase
         $this->assertNotNull($row);
         $this->assertSame('Original', $row->name, 'nothing written');
         $this->assertTrue((bool) $row->deleted);
+        $this->assertSame([], $this->loggedMessages('error'), 'a race lost to a delete is no error (owner, 2026-12-13, item 3)');
     }
 
     public function test_update_of_a_live_item_answers_200_with_what_it_wrote(): void

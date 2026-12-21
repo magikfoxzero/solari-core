@@ -51,4 +51,77 @@ class GdprPurgeLocksThePurgedTableTest extends TestCase
             $result->message,
         );
     }
+
+    /**
+     * gdprPurgeByUser() locks the first table it purges (in its order: the highest priority first), one
+     * it found on the database with a created_by column before its transaction, as it skips the others
+     * (BACKLOG "LOW (S-CORE-R2 open item 1)"): with the lock on EntityRelationship::class it failed on a
+     * database without core's tables, "GDPR purge by user failed: ... no such table: entity_relationships".
+     * The lock names created_by, the column the purge's own delete names.
+     */
+    #[Test]
+    public function test_a_users_purge_locks_a_table_it_purges_on_a_database_without_core_tables(): void
+    {
+        $this->openSqliteWindow('gl', migrate: false);
+        config(['archive.tables' => [
+            'notes' => ['priority' => 2, 'enabled' => true, 'cascade' => []],
+            'gl_missing' => ['priority' => 3, 'enabled' => true, 'cascade' => []],   // not on this database
+            'gl_ownerless' => ['priority' => 4, 'enabled' => true, 'cascade' => []], // no created_by: skipped
+        ]]);
+        Schema::connection('gl_a')->create('notes', function (Blueprint $table): void {
+            $table->string('record_id')->primary();
+            $table->string('created_by')->nullable();
+        });
+        Schema::connection('gl_a')->create('gl_ownerless', function (Blueprint $table): void {
+            $table->string('record_id')->primary();
+        });
+        DB::connection('gl_a')->table('notes')->insert([
+            ['record_id' => 'n1', 'created_by' => 'u1'],
+            ['record_id' => 'n2', 'created_by' => 'u2'],
+            ['record_id' => 'n3', 'created_by' => 'u1'],
+        ]);
+        DB::connection('gl_a')->table('gl_ownerless')->insert(['record_id' => 'o1']);
+        $inTransaction = $this->statementsInTransaction();
+
+        $result = app(ArchiveService::class)->gdprPurgeByUser('u1');
+
+        // [done, rows deleted, what is left, the transaction's first statement: the lock, on notes]
+        $this->assertSame(
+            [true, 2, ['n2'], ['o1'], 'update "notes" set "created_by" = "created_by" where 0 = 1'],
+            [$result->success, $result->mainDeleted, DB::connection('gl_a')->table('notes')->pluck('record_id')->all(),
+                DB::connection('gl_a')->table('gl_ownerless')->pluck('record_id')->all(), $inTransaction()[0] ?? null],
+            $result->message,
+        );
+    }
+
+    /** None of the configured tables on the database: nothing to purge, done, and no transaction. */
+    #[Test]
+    public function test_a_users_purge_on_a_database_without_any_configured_table_is_done_without_a_transaction(): void
+    {
+        $this->openSqliteWindow('gl', migrate: false);
+        config(['archive.tables' => ['gl_missing' => ['priority' => 2, 'enabled' => true, 'cascade' => []]]]);
+        $inTransaction = $this->statementsInTransaction();
+
+        $result = app(ArchiveService::class)->gdprPurgeByUser('u1');
+
+        $this->assertSame(
+            [true, 0, 0, 0, 'GDPR purge by user completed successfully', []],
+            [$result->success, $result->mainDeleted, $result->archiveDeleted, $result->cascadeDeleted, $result->message, $inTransaction()],
+        );
+    }
+
+    /** @return \Closure(): list<string> the statements run on gl_a inside a transaction, so far */
+    private function statementsInTransaction(): \Closure
+    {
+        $sql = [];
+        DB::listen(function (QueryExecuted $query) use (&$sql): void {
+            if ($query->connectionName === 'gl_a' && $query->connection->transactionLevel() >= 1) {
+                $sql[] = $query->sql;
+            }
+        });
+
+        return static function () use (&$sql): array {
+            return $sql;
+        };
+    }
 }

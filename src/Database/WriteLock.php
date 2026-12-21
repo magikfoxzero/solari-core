@@ -48,12 +48,12 @@ final class WriteLock
      * $on only names a table for the no-op write: SQLite's write lock is the whole database's, so any
      * model or model class on the transaction's connection takes the same lock. Pass the model the
      * transaction writes first where there is one; with no model at hand, transactionOn() names the
-     * table the transaction writes (core's archive batch and record purge, ArchiveService). Core's
-     * EntityRelationship stands in for a table the transaction may not write at two sites only, where no
-     * table is known before it starts: the "recently deleted" restore (RecentlyDeletedController::
-     * restore(): the record's type is resolved inside it) and ArchiveService::gdprPurgeByUser() (it
-     * purges whichever configured tables exist). Every migrated database has entity_relationships; on
-     * one without core's migrations those two fail at the lock ("no such table").
+     * table the transaction writes (core's archive batch, record purge and user purge, ArchiveService:
+     * the user purge names the first table it purges, found before it starts). Core's EntityRelationship
+     * stands in for a table the transaction may not write at one site only, where no table is known
+     * before it starts: the "recently deleted" restore (RecentlyDeletedController::restore(): the
+     * record's type is resolved inside it). Every migrated database has entity_relationships; on one
+     * without core's migrations that one fails at the lock ("no such table").
      *
      * @template TReturn
      *

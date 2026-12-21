@@ -349,17 +349,14 @@ class ArchiveService
         uasort($tables, fn (array $a, array $b): int => $b['priority'] <=> $a['priority']);
 
         try {
-            return \NewSolari\Core\Database\WriteLock::transaction(\NewSolari\Core\Entity\Models\EntityRelationship::class, function () use ($userId, $tables, &$totalMainDeleted, &$totalArchiveDeleted, &$totalCascadeDeleted) {
+            // the tables this database has, with the created_by column the purge deletes by, known before
+            // its transaction: the write lock names the first of them (SQLite's lock is the whole
+            // database's, any table takes it); none: nothing to purge, and no transaction. (The lock named
+            // EntityRelationship's table, so on a database without core's tables the purge failed: "no such
+            // table"; BACKLOG "LOW (S-CORE-R2 open item 1)".)
+            $tables = array_filter($tables, fn (string $tableName): bool => Schema::hasTable($tableName) && Schema::hasColumn($tableName, 'created_by'), ARRAY_FILTER_USE_KEY);
+            $purge = function () use ($userId, $tables, &$totalMainDeleted, &$totalArchiveDeleted, &$totalCascadeDeleted): GdprPurgeResult {
                 foreach ($tables as $tableName => $config) {
-                    if (! Schema::hasTable($tableName)) {
-                        continue;
-                    }
-
-                    // Check if table has created_by column
-                    if (! Schema::hasColumn($tableName, 'created_by')) {
-                        continue;
-                    }
-
                     // what the rows stand for outside the database goes too, at once (RecordsPurging)
                     event(new RecordsPurging($tableName, 'created_by', $userId));
 
@@ -400,7 +397,10 @@ class ArchiveService
                     cascadeDeleted: $totalCascadeDeleted,
                     message: 'GDPR purge by user completed successfully'
                 );
-            });
+            };
+            $first = array_key_first($tables);
+
+            return $first === null ? $purge() : \NewSolari\Core\Database\WriteLock::transactionOn(DB::connection(), $first, 'created_by', $purge);
         } catch (\Exception $e) {
             Log::error('GDPR purge by user failed', [
                 'user_id' => $userId,
@@ -744,14 +744,7 @@ class ArchiveService
             }
             $declared[$childTable] = $columns;
 
-            $rows = DB::table($childTable)
-                ->where(function ($q) use ($columns, $recordId) {
-                    foreach ($columns as $column) {
-                        $q->orWhere($column, $recordId);
-                    }
-                })
-                ->orderBy('record_id')
-                ->get();
+            $rows = DB::table($childTable)->where(self::naming($columns, $recordId))->orderBy('record_id')->get();
             if ($rows->isEmpty()) {
                 continue;
             }
@@ -867,6 +860,19 @@ class ArchiveService
         }
 
         return $columns;
+    }
+
+    /**
+     * @param  list<string>  $columns  columnsNaming()'s, never empty: the clause is "any of them is $recordId"
+     * @return \Closure(\Illuminate\Database\Query\Builder): void
+     */
+    private static function naming(array $columns, string $recordId): \Closure
+    {
+        return function (\Illuminate\Database\Query\Builder $q) use ($columns, $recordId): void {
+            foreach ($columns as $column) {
+                $q->orWhere($column, $recordId);
+            }
+        };
     }
 
     /** @var array<string, list<array{string, string}>>|null table => [referencing table, column] */
@@ -996,30 +1002,24 @@ class ArchiveService
     }
 
     /**
-     * GDPR cascade deletion for child tables.
+     * GDPR cascade deletion for child tables: the rows of $childTable that name the record in a column
+     * columnsNaming() finds (a foreign key to it, or <singular>_id; until 2026-12-21 the naming rule alone,
+     * which missed people's person_id, chat rooms' room_id, prompt chains' chain_id and the like, whose keys
+     * refused the purge: W8A CORE-GDPR), their archive copies, and the archived children of an archived record.
      */
     protected function gdprPurgeCascade(string $childTable, string $parentTable, string $parentRecordId): int
     {
-        if (! Schema::hasTable($childTable)) {
-            return 0;
-        }
-
-        $parentFk = $this->getParentForeignKey($parentTable);
-
-        if (! Schema::hasColumn($childTable, $parentFk)) {
+        // none for a child table that is not on the database (no key is from it, it has no column)
+        $columns = $this->columnsNaming($childTable, $parentTable);
+        if ($columns === []) {
             return 0;
         }
 
         $deleted = 0;
         $childArchiveTable = $this->getArchiveTableName($childTable);
 
-        // Delete from child archive table
         if (Schema::hasTable($childArchiveTable)) {
-            // Need to find original record IDs first
-            $childRecordIds = DB::table($childTable)
-                ->where($parentFk, $parentRecordId)
-                ->pluck('record_id')
-                ->toArray();
+            $childRecordIds = DB::table($childTable)->where(self::naming($columns, $parentRecordId))->pluck('record_id')->toArray();
 
             if (! empty($childRecordIds)) {
                 $deleted += DB::table($childArchiveTable)
@@ -1028,16 +1028,16 @@ class ArchiveService
             }
             // and the archived children of an archived record, which the child table no longer
             // names (an archived file's versions were left in file_versions_archive, 2026-12-06)
-            if (Schema::hasColumn($childArchiveTable, $parentFk)) {
-                $deleted += DB::table($childArchiveTable)
-                    ->where($parentFk, $parentRecordId)
-                    ->delete();
+            foreach ($columns as $column) {
+                if (Schema::hasColumn($childArchiveTable, $column)) {
+                    $deleted += DB::table($childArchiveTable)->where($column, $parentRecordId)->delete();
+                }
             }
         }
 
         // Delete from child main table
         $deleted += DB::table($childTable)
-            ->where($parentFk, $parentRecordId)
+            ->where(self::naming($columns, $parentRecordId))
             ->delete();
 
         return $deleted;

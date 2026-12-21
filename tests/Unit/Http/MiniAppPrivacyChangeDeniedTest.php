@@ -2,17 +2,18 @@
 
 namespace NewSolari\Core\Tests\Unit\Http;
 
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
+
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Schema;
 use NewSolari\Core\Contracts\IdentityUserContract;
 use NewSolari\Core\Entity\BaseEntity;
 use NewSolari\Core\Http\BaseController;
 use NewSolari\Core\Http\Traits\MiniAppControllerTrait;
 use NewSolari\Core\Plugin\MiniAppBase;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use NewSolari\Identity\Models\IdentityPartition;
 use NewSolari\Identity\Models\IdentityUser;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
@@ -27,7 +28,7 @@ use Tests\TestCase;
  */
 class MiniAppPrivacyChangeDeniedTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabaseWithProbeTables;
 
     private IdentityPartition $partition;
 
@@ -35,11 +36,9 @@ class MiniAppPrivacyChangeDeniedTest extends TestCase
 
     private IdentityUser $editor;
 
-    protected function setUp(): void
+    protected function probeTables(): array
     {
-        parent::setUp();
-
-        Schema::create('privacy_probe_items', function (Blueprint $table) {
+        return ['privacy_probe_items' => function (Blueprint $table) {
             $table->string('record_id')->primary();
             $table->string('partition_id');
             $table->string('name');
@@ -49,7 +48,12 @@ class MiniAppPrivacyChangeDeniedTest extends TestCase
             $table->boolean('deleted')->default(false);
             $table->string('deleted_by')->nullable();
             $table->timestamps();
-        });
+        }];
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
 
         $this->partition = IdentityPartition::create(['record_id' => 'privacy-partition', 'name' => 'Privacy']);
         $this->owner = $this->user('privacy-owner');

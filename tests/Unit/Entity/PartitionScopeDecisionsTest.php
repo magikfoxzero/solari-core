@@ -3,19 +3,19 @@
 namespace NewSolari\Core\Tests\Unit\Entity;
 
 require_once __DIR__.'/../../Support/CapturesLogs.php';
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Context;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use NewSolari\Core\Entity\Scopes\PartitionScope;
 use NewSolari\Core\Http\PartitionContext;
 use NewSolari\Core\Security\AllPartitionsForSystemUsers;
 use NewSolari\Core\Tests\Support\CapturesLogs;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use NewSolari\Identity\Models\IdentityUser;
 use Tests\TestCase;
 
@@ -32,25 +32,31 @@ use Tests\TestCase;
 class PartitionScopeDecisionsTest extends TestCase
 {
     use CapturesLogs;
-    use RefreshDatabase;
+    use RefreshDatabaseWithProbeTables;
 
     private const WARNING = 'PartitionScope: No partition context for authenticated user, denying all data';
 
     private const DEBUG = 'PartitionScope: No validated partition for unauthenticated request';
 
+    protected function probeTables(): array
+    {
+        return [
+            'scope_probe_rows' => function (Blueprint $table) {
+                $table->string('record_id')->primary();
+                $table->string('partition_id')->nullable();
+                $table->string('label_id')->nullable();
+            },
+            'scope_probe_labels' => function (Blueprint $table) {
+                $table->string('record_id')->primary();
+                $table->string('partition_id')->nullable();
+            },
+        ];
+    }
+
     protected function setUp(): void
     {
         parent::setUp();
 
-        Schema::create('scope_probe_rows', function (Blueprint $table) {
-            $table->string('record_id')->primary();
-            $table->string('partition_id')->nullable();
-            $table->string('label_id')->nullable();
-        });
-        Schema::create('scope_probe_labels', function (Blueprint $table) {
-            $table->string('record_id')->primary();
-            $table->string('partition_id')->nullable();
-        });
         DB::table('scope_probe_rows')->insert([
             ['record_id' => 'a1', 'partition_id' => 'p-a', 'label_id' => 'l-b'],
             ['record_id' => 'a2', 'partition_id' => 'p-a', 'label_id' => null],

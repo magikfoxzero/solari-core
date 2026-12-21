@@ -2,12 +2,13 @@
 
 namespace NewSolari\Core\Tests\Unit\Validation;
 
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
+
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use NewSolari\Core\Validation\ReadableRecord;
 use NewSolari\Identity\Models\IdentityPartition;
 use NewSolari\Identity\Models\IdentityUser;
@@ -27,7 +28,7 @@ use Tests\TestCase;
  */
 class ReadableRecordRefusalTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabaseWithProbeTables;
 
     private const P = 'part-rr-refusal-0000-000000000001';
 
@@ -37,14 +38,9 @@ class ReadableRecordRefusalTest extends TestCase
 
     private IdentityUser $member;
 
-    protected function setUp(): void
+    protected function probeTables(): array
     {
-        parent::setUp();
-        IdentityPartition::create(['record_id' => self::P, 'name' => 'Refusals']);
-        $this->owner = $this->user('rr_ref_owner');
-        $this->member = $this->user('rr_ref_member');
-
-        Schema::create(self::TABLE, function (Blueprint $table) {
+        return [self::TABLE => function (Blueprint $table) {
             $table->increments('id');
             $table->string('record_id');
             $table->binary('code')->nullable();
@@ -53,7 +49,16 @@ class ReadableRecordRefusalTest extends TestCase
             $table->string('created_by')->nullable();
             $table->boolean('is_public')->default(false);
             $table->boolean('deleted')->default(false);
-        });
+        }];
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        IdentityPartition::create(['record_id' => self::P, 'name' => 'Refusals']);
+        $this->owner = $this->user('rr_ref_owner');
+        $this->member = $this->user('rr_ref_member');
+
         DB::table(self::TABLE)->insert([
             'record_id' => 'row-1', 'code' => '7', 'score' => 5.5, 'partition_id' => self::P,
             'created_by' => $this->owner->record_id, 'is_public' => false, 'deleted' => false,

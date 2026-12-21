@@ -443,6 +443,15 @@ abstract class MiniAppBase extends PluginBase
             ]);
 
             return $result;
+        } catch (\NewSolari\Core\Entity\RecordGoneException $e) {
+            // deleted since the caller read it: the race's normal outcome (another request's delete came
+            // first), answered 404, so no error (owner, 2026-12-13, item 3)
+            Log::info('Data item update refused: the item is gone', [
+                'plugin' => $this->getId(),
+                'entity_id' => $entity->record_id,
+                'user_id' => $user->getRecordId(),
+            ]);
+            throw $e;
         } catch (\Exception $e) {
             Log::error('Failed to update data item', [
                 'plugin' => $this->getId(),

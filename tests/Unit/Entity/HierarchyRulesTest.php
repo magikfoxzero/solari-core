@@ -2,13 +2,14 @@
 
 namespace NewSolari\Core\Tests\Unit\Entity;
 
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
+
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use NewSolari\Core\Entity\BaseEntity;
 use NewSolari\Core\Entity\Traits\HasHierarchy;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use Tests\TestCase;
 
 /**
@@ -33,7 +34,7 @@ use Tests\TestCase;
  */
 class HierarchyRulesTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabaseWithProbeTables;
 
     public const TABLE = 'hierarchy_probe_nodes';
 
@@ -41,12 +42,11 @@ class HierarchyRulesTest extends TestCase
 
     private const P = 'p-hier';
 
-    protected function setUp(): void
+    protected function probeTables(): array
     {
-        parent::setUp();
+        $tables = [];
         foreach ([self::TABLE => true, self::PLAIN => false] as $table => $deletedBy) {
-            Schema::dropIfExists($table);
-            Schema::create($table, function (Blueprint $t) use ($deletedBy) {
+            $tables[$table] = function (Blueprint $t) use ($deletedBy) {
                 $t->string('record_id', 36)->primary();
                 $t->string('partition_id', 36)->nullable();
                 $t->string('parent_id', 36)->nullable();
@@ -56,15 +56,10 @@ class HierarchyRulesTest extends TestCase
                     $t->string('deleted_by', 36)->nullable();
                 }
                 $t->timestamps();
-            });
+            };
         }
-    }
 
-    protected function tearDown(): void
-    {
-        Schema::dropIfExists(self::TABLE);
-        Schema::dropIfExists(self::PLAIN);
-        parent::tearDown();
+        return $tables;
     }
 
     public function test_a_parent_is_refused_once_the_walk_up_meets_the_depth_limit_of_records(): void
