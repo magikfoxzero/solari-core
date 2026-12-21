@@ -208,7 +208,7 @@ trait HasUnifiedRelationships
         // Use DB transaction with locking to prevent race conditions (LOGIC-MED-004).
         // (A type the registry marked allows_duplicates skipped this lookup; none was ever
         // registered, and the registry is gone.)
-        $relationship = \Illuminate\Support\Facades\DB::transaction(function () use (
+        $relationship = \NewSolari\Core\Database\WriteLock::transaction(EntityRelationship::class, function () use (
             $partitionId, $relationshipType, $sourceType, $sourceId, $targetType, $targetId,
             $options, $metadata, $createdBy, $row
         ) {

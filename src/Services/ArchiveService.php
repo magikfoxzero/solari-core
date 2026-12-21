@@ -263,7 +263,7 @@ class ArchiveService
         $cascadeDeleted = 0;
 
         try {
-            return DB::transaction(function () use ($tableName, $archiveTable, $recordId, &$mainDeleted, &$archiveDeleted, &$cascadeDeleted) {
+            return \NewSolari\Core\Database\WriteLock::transactionOn(DB::connection(), $tableName, 'record_id', function () use ($tableName, $archiveTable, $recordId, &$mainDeleted, &$archiveDeleted, &$cascadeDeleted) {
                 // what the rows stand for outside the database goes too, at once (the files
                 // module's stored bytes: RecordsPurging, 2026-12-06), read while the rows are here
                 event(new RecordsPurging($tableName, 'record_id', $recordId));
@@ -349,7 +349,7 @@ class ArchiveService
         uasort($tables, fn (array $a, array $b): int => $b['priority'] <=> $a['priority']);
 
         try {
-            return DB::transaction(function () use ($userId, $tables, &$totalMainDeleted, &$totalArchiveDeleted, &$totalCascadeDeleted) {
+            return \NewSolari\Core\Database\WriteLock::transaction(\NewSolari\Core\Entity\Models\EntityRelationship::class, function () use ($userId, $tables, &$totalMainDeleted, &$totalArchiveDeleted, &$totalCascadeDeleted) {
                 foreach ($tables as $tableName => $config) {
                     if (! Schema::hasTable($tableName)) {
                         continue;
@@ -632,7 +632,7 @@ class ArchiveService
                     continue;
                 }
 
-                $archived += DB::transaction(function () use ($sourceTable, $archiveTable, $record, $plan): int {
+                $archived += \NewSolari\Core\Database\WriteLock::transactionOn(DB::connection(), $sourceTable, 'record_id', function () use ($sourceTable, $archiveTable, $record, $plan): int {
                     foreach ($plan as [$table, $row]) {
                         $this->moveToArchive($table, $this->getArchiveTableName($table), $row);
                     }
@@ -641,12 +641,12 @@ class ArchiveService
                     return count($plan) + 1;
                 });
             } catch (\Exception $e) {
-                $failed++;
-                Log::warning('Failed to archive record', [
-                    'table' => $sourceTable,
-                    'record_id' => $record->record_id ?? 'unknown',
-                    'error' => $e->getMessage(),
-                ]);
+                // the move rolled back: skipped if a row of it is no longer as the batch read it, else failed
+                if ($this->skippedAfterItsMoveThrew($e, $sourceTable, $record)) {
+                    $skipped++;
+                } else {
+                    $failed++;
+                }
             }
         }
 
@@ -691,15 +691,15 @@ class ArchiveService
     }
 
     /**
-     * Copy one row to its archive table (record_id as original_record_id, with the archive's
-     * metadata; its table's `scrub` columns null: archives keep no credentials) and delete it from
-     * its table. A row that is gone already (another run archived it) throws, so the caller's
-     * transaction rolls back and nothing is archived twice. Its deletion-ledger entries go with it
-     * (nothing can restore it now, nor anything through it).
+     * Copy one row to its archive table as it is now (stillSelected(): read again under the move's
+     * lock, still as the batch selected it; record_id as original_record_id, with the archive's
+     * metadata; its table's `scrub` columns null: archives keep no credentials) and delete it from its
+     * table while it is still a deleted row there; a row that is not throws, so the move rolls back and
+     * its record is skipped (skippedAfterItsMoveThrew()). Its deletion-ledger entries go with it.
      */
     private function moveToArchive(string $table, string $archiveTable, \stdClass $row): void
     {
-        $data = (array) $row;
+        $data = (array) $this->stillSelected($table, $row);
         $originalRecordId = self::recordIdOf($row);
 
         unset($data['record_id']);
@@ -714,9 +714,9 @@ class ArchiveService
 
         DB::table($archiveTable)->insert($data);
 
-        $deleted = DB::table($table)->where('record_id', $originalRecordId)->delete();
+        $deleted = DB::table($table)->where('record_id', $originalRecordId)->where('deleted', true)->delete();
         if ($deleted !== 1) {
-            throw new \RuntimeException("{$table} {$originalRecordId} was not in its table to archive");
+            throw new \Illuminate\Database\RecordsNotFoundException("{$table} {$originalRecordId} is no longer a deleted row of its table");
         }
         DeletionLedger::forgetAll($this->ledgerConnection(), $table, $originalRecordId);
     }
@@ -982,7 +982,7 @@ class ArchiveService
             }
             $after = self::recordIdOf($orphans->last());
 
-            $batchResult = $this->archiveBatch($childTable, $childArchiveTable, $orphans);
+            $batchResult = $this->archiveOrphanBatch($childTable, $parentTable, $parentFk, $childArchiveTable, $orphans);
             $archived += $batchResult['archived'];
             $failed += $batchResult['failed'];
             $skipped += $batchResult['skipped'];
@@ -1260,5 +1260,120 @@ class ArchiveService
             'failed' => $failed,
             'timestamp' => now()->toIso8601String(),
         ]);
+    }
+
+    /**
+     * After a record's move to the archive threw (its transaction rolled back: nothing of it was
+     * copied or deleted), whether the record counts as skipped rather than failed: a row of the move
+     * was no longer as the batch read it (a RecordsNotFoundException of stillSelected() or of
+     * moveToArchive()'s delete): restored, deleted again, moved, or archived since. It stays where it
+     * is, as any skipped record, and the batch goes on; anything else is a failure, as before. Logged.
+     *
+     * Since 2026-12-20 (REVIEW-SCORE2 L3, the coordinator's ruling): archiveTable() reads its batch
+     * outside any transaction and moveToArchive()'s delete named record_id only, so a record restored
+     * between the batch read and its move was archived anyway (its live row deleted, the batch's copy
+     * archived), and a row another run had archived counted as a failure. coverage/core.md CORE-97.
+     */
+    private function skippedAfterItsMoveThrew(\Exception $e, string $sourceTable, \stdClass $record): bool
+    {
+        if ($e instanceof \Illuminate\Database\RecordsNotFoundException) {
+            Log::info('Archive skipped a record', [
+                'table' => $sourceTable,
+                'record_id' => $record->record_id ?? 'unknown',
+                'reason' => $e->getMessage(),
+            ]);
+
+            return true;
+        }
+        Log::warning('Failed to archive record', [
+            'table' => $sourceTable,
+            'record_id' => $record->record_id ?? 'unknown',
+            'error' => $e->getMessage(),
+        ]);
+
+        return false;
+    }
+
+    /**
+     * The row as it is now, read again inside its move's transaction (after the write lock, the
+     * transaction's first statement): by record_id, still deleted, in the partition it was read in,
+     * still past its table's retention (updated_at, as the batch's select) if it was when read, and -
+     * moved as an orphan (archiveOrphanBatch()) - with its parent still gone; locked for update (MySQL;
+     * SQLite's grammar emits no lock clause, and the write lock is held). The archive copies this row,
+     * not the batch's copy. None such: a RecordsNotFoundException, so the record is skipped.
+     *
+     * The run's own flags (ignoreRetention, the partition it is limited to) are archiveTable()'s and
+     * are not passed to archiveBatch(), so the conditions come from the row as the batch read it:
+     * for a run that keeps retention and names a partition they are the batch's own; for any other
+     * run they are stricter (a row read past retention and deleted again since waits for its new
+     * retention even under --ignore-retention; a row moved to another partition since waits too).
+     *
+     * Since 2026-12-20 (REVIEW-SCORE2 round 5, the coordinator's ruling (c); coverage/core.md
+     * CORE-97): until then only moveToArchive()'s delete checked the row again (`deleted`): a record
+     * restored, edited and deleted again after the batch read was archived with the batch's stale
+     * copy, an edit made after the read was lost, and retention and partition were not checked again.
+     */
+    private function stillSelected(string $table, \stdClass $read): \stdClass
+    {
+        $recordId = self::recordIdOf($read);
+        $query = DB::table($table)->where('record_id', $recordId)->where('deleted', true);
+        if (property_exists($read, 'partition_id')) {
+            if ($read->partition_id === null) {
+                $query->whereNull('partition_id');
+            } else {
+                $query->where('partition_id', $read->partition_id);
+            }
+        }
+        $cutoff = now()->subDays($this->retentionDays($table));
+        $updatedAt = $read->updated_at ?? null;
+        if (is_string($updatedAt) && \Illuminate\Support\Carbon::parse($updatedAt)->lt($cutoff)) {
+            $query->where('updated_at', '<', $cutoff);
+        }
+        $orphan = $this->orphanRun;
+        if ($orphan !== null && $orphan['table'] === $table && isset($orphan['ids'][$recordId])) {
+            $query->whereNotExists(function (\Illuminate\Database\Query\Builder $q) use ($orphan, $table): void {
+                $q->select(DB::raw(1))
+                    ->from($orphan['parent'])
+                    ->whereColumn("{$orphan['parent']}.record_id", '=', "{$table}.{$orphan['fk']}");
+            });
+        }
+        $row = $query->lockForUpdate()->first();
+        if (! $row instanceof \stdClass) {
+            throw new \Illuminate\Database\RecordsNotFoundException("{$table} {$recordId} is no longer as the archive read it (restored, deleted again, moved, or gone)");
+        }
+
+        return $row;
+    }
+
+    /**
+     * The orphan batch archiveOrphanBatch() is moving: its child table, its parent table, the child's
+     * column that names the parent, and the orphans' record_ids (stillSelected() checks, for each,
+     * that its parent is still gone, as the orphan select read it).
+     *
+     * @var array{table: string, parent: string, fk: string, ids: array<string, true>}|null
+     */
+    private ?array $orphanRun = null;
+
+    /**
+     * archiveBatch() for a batch of orphaned children (archiveOrphanedChildren()): each is moved only
+     * while its parent is still gone (stillSelected()), as the orphan select (whereNotExists) read it.
+     *
+     * @param  Collection<int, \stdClass>  $orphans
+     * @return array{archived: int, failed: int, skipped: int}
+     */
+    private function archiveOrphanBatch(string $childTable, string $parentTable, string $parentFk, string $childArchiveTable, Collection $orphans): array
+    {
+        $ids = [];
+        foreach ($orphans as $orphan) {
+            if (is_string($orphan->record_id ?? null)) {
+                $ids[$orphan->record_id] = true;
+            }
+        }
+        $this->orphanRun = ['table' => $childTable, 'parent' => $parentTable, 'fk' => $parentFk, 'ids' => $ids];
+        try {
+            return $this->archiveBatch($childTable, $childArchiveTable, $orphans);
+        } finally {
+            $this->orphanRun = null;
+        }
     }
 }

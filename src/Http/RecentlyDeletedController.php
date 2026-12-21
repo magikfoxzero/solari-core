@@ -49,7 +49,7 @@ class RecentlyDeletedController extends BaseController
             // second restore) never both act on it
             $restored = $partition === null
                 ? null
-                : DB::transaction(fn () => RecentlyDeleted::restore($type, $id, $user, $partition));
+                : \NewSolari\Core\Database\WriteLock::transaction(\NewSolari\Core\Entity\Models\EntityRelationship::class, fn () => RecentlyDeleted::restore($type, $id, $user, $partition));
         } catch (HttpExceptionInterface|HttpResponseException|AuthenticationException|AuthorizationException|ValidationException $e) {
             // a module's own refusal of the restore (a folder whose name was taken since: 409)
             throw $e;

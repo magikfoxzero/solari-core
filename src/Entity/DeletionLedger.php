@@ -92,7 +92,7 @@ final class DeletionLedger
             'id' => self::keyOf($model),
         ];
 
-        return $connection->transaction(function () use ($connection, $model, $delete, $frame, $outer): bool {
+        return \NewSolari\Core\Database\WriteLock::transaction($model, function () use ($connection, $model, $delete, $frame, $outer): bool {
             self::$frames[] = $frame;
             try {
                 $done = $delete();
@@ -145,7 +145,7 @@ final class DeletionLedger
             return $restore();
         }
 
-        return $connection->transaction(function () use ($connection, $restore, $table, $id, $key): bool {
+        return \NewSolari\Core\Database\WriteLock::transaction($model, function () use ($connection, $restore, $table, $id, $key): bool {
             self::$restoring[$key] = true;
             try {
                 if (! $restore()) {

@@ -11,9 +11,12 @@ use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
  * DispatchesActionsLikeWebos is used here for the same reason and is a no-op in webos: no webos controller
  * inherits Illuminate's callAction() through App\Http\Controllers\Controller, so WebosControllerDispatcher
  * dispatches every one as Laravel does. It matters in the module services, whose TestCases use it too.
+ * SqliteWriteWindow (the SQLite write-lock probes' file database and second connection) is used here for
+ * the same reason: core's probes extend this class; a module's probe uses the trait itself.
  */
 abstract class TestCase extends BaseTestCase
 {
     use DispatchesActionsLikeWebos;
     use ForgetsGuards;
+    use SqliteWriteWindow;
 }

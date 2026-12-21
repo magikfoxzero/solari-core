@@ -30,6 +30,20 @@ class CoreServiceProvider extends ServiceProvider
         self::defineSharedCacheStore();
         self::disableServedDisks();
 
+        // On SQLite the framework's database cache store and queue read before they write, in a
+        // transaction of their own (a throttled request's count; a job's pop, delete and release):
+        // core's subclasses take the write lock first (Database\LockFirstDatabaseStore and
+        // LockFirstDatabaseQueue, SQLITE-SWEEP-PLAN Q3a; on any other driver they are the framework's
+        // own). Registered on each manager as it is made, so no store or queue made earlier escapes it.
+        $this->app->extend('cache', function (\Illuminate\Cache\CacheManager $cache): \Illuminate\Cache\CacheManager {
+            return $cache->extend('database', fn (\Illuminate\Contracts\Foundation\Application $app, array $config): \Illuminate\Cache\Repository => Database\LockFirstDatabaseStore::repository($cache, $app, $config));
+        });
+        $this->app->extend('queue', function (\Illuminate\Queue\QueueManager $queue): \Illuminate\Queue\QueueManager {
+            $queue->extend('database', fn (): Database\LockFirstDatabaseConnector => new Database\LockFirstDatabaseConnector($this->app->make(\Illuminate\Database\ConnectionResolverInterface::class)));
+
+            return $queue;
+        });
+
         // Every app's `throttle` middleware (named limiters, throttle:N,M) counts atomically
         // before it decides: see Security\AtomicThrottleRequests (verification/smt m6).
         $this->app->bind(\Illuminate\Routing\Middleware\ThrottleRequests::class, Security\AtomicThrottleRequests::class);

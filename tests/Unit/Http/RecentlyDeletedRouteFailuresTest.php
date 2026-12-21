@@ -7,12 +7,15 @@ require_once __DIR__.'/../../Support/ContractUser.php';
 
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use NewSolari\Core\Contracts\PartitionAppServiceContract;
 use NewSolari\Core\Deletion\RecentlyDeleted;
+use NewSolari\Core\Entity\Models\EntityRelationship;
 use NewSolari\Core\Http\RecentlyDeletedController;
 use NewSolari\Core\Tests\Support\CapturesLogs;
 use NewSolari\Core\Tests\Support\ContractUser;
@@ -41,6 +44,13 @@ class RecentlyDeletedRouteFailuresTest extends TestCase
         parent::setUp();
         config(['app.debug' => false]);
         $this->captureLogs();
+        // the restore runs in WriteLock::transaction(EntityRelationship::class, ...): on SQLite its first
+        // statement is a no-op write to core's entity_relationships, which every migrated database has;
+        // this test's database is not migrated (SQLite sweep, 2026-12-19; on MySQL the lock is no statement)
+        $relationships = new EntityRelationship;
+        if ($relationships->getConnection()->getDriverName() === 'sqlite' && ! Schema::hasTable($relationships->getTable())) {
+            Schema::create($relationships->getTable(), fn (Blueprint $t) => $t->string($relationships->getKeyName())->primary());
+        }
     }
 
     public function test_a_caller_with_no_working_partition_lists_nothing_without_asking_a_module(): void

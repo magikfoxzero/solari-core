@@ -115,13 +115,15 @@ class ArchiveDeletedRecordsCommand extends Command
         $results = [];
         $totalArchived = 0;
         $totalFailed = 0;
+        $totalSkipped = 0;
 
         if ($specificTable) {
             $result = $archiveService->archiveTable($specificTable, $partitionId, $ignoreRetention);
             $results[$specificTable] = $result;
             $totalArchived += $result->archived;
             $totalFailed += $result->failed;
-            $progressBar->advance($result->archived + $result->failed);
+            $totalSkipped += $result->skipped;
+            $progressBar->advance($result->archived + $result->skipped + $result->failed);
         } else {
             // Archive tables in archive.tables' order (not by `priority`, which only archiveAll()
             // sorts by). The order is not needed for correctness (C-103, 2026-12-06, core.md
@@ -137,7 +139,8 @@ class ArchiveDeletedRecordsCommand extends Command
                     $results[$table] = $result;
                     $totalArchived += $result->archived;
                     $totalFailed += $result->failed;
-                    $progressBar->advance($result->archived + $result->failed);
+                    $totalSkipped += $result->skipped;
+                    $progressBar->advance($result->archived + $result->skipped + $result->failed);
                 }
             }
         }
@@ -145,17 +148,20 @@ class ArchiveDeletedRecordsCommand extends Command
         $progressBar->finish();
         $this->newLine(2);
 
-        // Display results
+        // Display results. Skipped: not archived on its own turn - held by a restorable deletion, waiting
+        // on a dependant, or no longer as the batch read it: restored, moved, re-deleted or gone (purged,
+        // archived by another run, or with another record earlier in this batch). coverage/core.md CORE-97
         $this->info('Archive Results:');
         $resultData = [];
         foreach ($results as $table => $result) {
             $status = $result->isSuccessful() ? '<fg=green>OK</>' : '<fg=red>FAILED</>';
-            $resultData[] = [$table, $result->archived, $result->failed, $status];
+            $resultData[] = [$table, $result->archived, $result->skipped, $result->failed, $status];
         }
-        $this->table(['Table', 'Archived', 'Failed', 'Status'], $resultData);
+        $this->table(['Table', 'Archived', 'Skipped', 'Failed', 'Status'], $resultData);
 
         $this->newLine();
         $this->info("Total archived: {$totalArchived}");
+        $this->info("Total skipped: {$totalSkipped}");
 
         if ($totalFailed > 0) {
             $this->error("Total failed: {$totalFailed}");

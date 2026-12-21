@@ -178,7 +178,7 @@ trait Shareable
         $useLocking = config('database.default') !== 'sqlite';
 
         // ATOMIC OPERATION: Wrap all operations in a transaction with pessimistic locking
-        return DB::transaction(function () use ($recipient, $sharer, $permission, $message, $expiresAt, $useLocking) {
+        return \NewSolari\Core\Database\WriteLock::transaction(RecordShare::class, function () use ($recipient, $sharer, $permission, $message, $expiresAt, $useLocking) {
             // Every row this user has on the record, revoked and expired ones included (the
             // global scopes would hide revoked rows, which the unique index still counts), locked
             $existingQuery = RecordShare::withoutGlobalScopes()
@@ -245,7 +245,7 @@ trait Shareable
         $useLocking = config('database.default') !== 'sqlite';
 
         // ATOMIC OPERATION: Wrap all operations in a transaction with pessimistic locking
-        return DB::transaction(function () use ($recipient, $revoker, $useLocking) {
+        return \NewSolari\Core\Database\WriteLock::transaction(RecordShare::class, function () use ($recipient, $revoker, $useLocking) {
             $shareQuery = $this->shares()
                 ->where('shared_with_user_id', $recipient->getRecordId())
                 ->where('deleted', false);
