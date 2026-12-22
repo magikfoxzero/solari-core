@@ -291,11 +291,41 @@ class GdprPurgeDeletesWhatItNamesTest extends TestCase
     }
 
     /**
+     * A parent's singular is the English one (Str::singular; C-GDPR, 2026-12-22, BACKLOG "LOW, latent (W8A
+     * CORE-GDPR"): gd_boxes names its children by gd_box_id, gd_people by gd_person_id. Until then every
+     * trailing s was trimmed (gd_boxe_id, gd_people_id), so such children stayed while the purge answered
+     * success, unless a foreign key named them.
+     */
+    #[Test]
+    public function test_the_children_of_a_parent_table_are_found_by_its_english_singular(): void
+    {
+        config(['archive.tables.gd_boxes' => ['priority' => 2, 'enabled' => true, 'cascade' => ['gd_box_labels']],
+            'archive.tables.gd_people' => ['priority' => 2, 'enabled' => true, 'cascade' => ['gd_person_notes']]]);
+        $this->table('gd_boxes');
+        $this->table('gd_box_labels', 'gd_box_id');
+        $this->table('gd_people');
+        $this->table('gd_person_notes', 'gd_person_id');
+        $db = DB::connection('gd_a');
+        $db->table('gd_boxes')->insert(['record_id' => 'b1', 'created_by' => 'u1']);
+        $db->table('gd_box_labels')->insert([['record_id' => 'l1', 'gd_box_id' => 'b1', 'created_by' => 'u2'], ['record_id' => 'l9', 'gd_box_id' => 'b9', 'created_by' => 'u2']]);
+        $db->table('gd_people')->insert(['record_id' => 'p1', 'created_by' => 'u1']);
+        $db->table('gd_person_notes')->insert([['record_id' => 'q1', 'gd_person_id' => 'p1', 'created_by' => 'u2'], ['record_id' => 'q9', 'gd_person_id' => 'p9', 'created_by' => 'u2']]);
+
+        $answers = [self::answer(app(ArchiveService::class)->gdprPurge('gd_boxes', 'b1')), self::answer(app(ArchiveService::class)->gdprPurge('gd_people', 'p1'))];
+
+        $this->assertSame([[true, 1, 0, 1, 'GDPR purge completed successfully'], [true, 1, 0, 1, 'GDPR purge completed successfully']], $answers);
+        $this->assertSame([['l9'], ['q9']], array_map($this->ids(...), ['gd_box_labels', 'gd_person_notes']));
+    }
+
+    /**
      * A child is found by its foreign keys to the record's id too, whatever their name (columnsNaming(); since
      * W8A CORE-GDPR, 2026-12-21: people's details name a person by person_id, which the naming rule spells
      * people_id), and by no other key: a key to another column of the parent (gd_books.shelf_code, to
-     * gd_shelves.code) names no record, even with a value that is a record's id. (The suite's real tables:
-     * GdprPurgeFindsChildrenByTheirForeignKeysTest, GdprCascadesFindTheirChildrenTest.)
+     * gd_shelves.code) is not followed, even with a value that is a record's id. (Such a book does depend on
+     * its shelf - its key would refuse the purge of a shelf whose code it holds - but not by the record's
+     * id, which is all the purge deletes by; GdprCascadesFindTheirChildrenTest reports any such key to a
+     * configured table: REVIEW-CORE2 NIT-1. The suite's real tables: GdprPurgeFindsChildrenByTheirForeignKeysTest,
+     * GdprCascadesFindTheirChildrenTest.)
      */
     #[Test]
     public function test_a_child_is_found_by_its_foreign_keys_to_the_records_id_and_by_no_other_key(): void

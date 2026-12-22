@@ -178,6 +178,13 @@ class CoreServiceProvider extends ServiceProvider
             fn (\Illuminate\Contracts\Translation\Translator $translator, array $data, array $rules, array $messages, array $attributes) => new \NewSolari\Core\Validation\StorableDateValidator($translator, $data, $rules, $messages, $attributes)
         );
 
+        // Every app refuses a JSON body holding a number that is not finite (1e999 reads as INF,
+        // which the size rules turned into a 500): a 422 before routing, the last of the app's
+        // global middleware (Security\RefuseNonFiniteNumbers). On the HTTP kernel when it is
+        // resolved, after bootstrap/app.php's withMiddleware() has set the app's own list (a test's
+        // first request), or now when it is resolved already (an HTTP request resolves it first).
+        $this->callAfterResolving(\Illuminate\Contracts\Http\Kernel::class, Security\RefuseNonFiniteNumbers::appendTo(...));
+
         $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
 
         if ($this->app->runningInConsole()) {

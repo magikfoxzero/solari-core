@@ -310,8 +310,10 @@ class ExactRestoreTest extends TestCase
         $this->assertSame(0, DB::table(DeletionLedger::TABLE)->whereIn('member_id', [$a->record_id, $row])->count(),
             'no entry of the purged record, nor of what its deletion took');
 
-        // nothing can restore the row now: it is archived on its own
-        $this->assertSame(1, $service->archiveTable('entity_relationships', self::PART, true)->archived);
+        // and the link its deletion took went with it: a purged record's links do (W8A CORE-GDPR b, C-GDPR
+        // 2026-12-22; until then the link stayed, to be archived on its own once no deletion held it)
+        $this->assertSame(0, DB::table('entity_relationships')->where('record_id', $row)->count());
+        $this->assertSame(0, $service->archiveTable('entity_relationships', self::PART, true)->archived);
     }
 
     /** @param array<string, bool> $tables table => enabled (no cascade, nothing scrubbed) */

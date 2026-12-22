@@ -53,11 +53,13 @@ class GdprPurgeLocksThePurgedTableTest extends TestCase
     }
 
     /**
-     * gdprPurgeByUser() locks the first table it purges (in its order: the highest priority first), one
-     * it found on the database with a created_by column before its transaction, as it skips the others
-     * (BACKLOG "LOW (S-CORE-R2 open item 1)"): with the lock on EntityRelationship::class it failed on a
-     * database without core's tables, "GDPR purge by user failed: ... no such table: entity_relationships".
-     * The lock names created_by, the column the purge's own delete names.
+     * gdprPurgeByUser()'s lock names a table it purges, one it found on the database with a created_by
+     * column before its transaction, as it skips the others (BACKLOG "LOW (S-CORE-R2 open item 1)"): with
+     * the lock on EntityRelationship::class it failed on a database without core's tables, "GDPR purge by
+     * user failed: ... no such table: entity_relationships". The lock names created_by, the column the
+     * purge's own delete names. (The code names the first such table in its order; this database has one,
+     * so the test does not tell that from any other it purges. On SQLite the lock is the whole database's,
+     * whichever table it names: REVIEW-CORE2 NIT-2.)
      */
     #[Test]
     public function test_a_users_purge_locks_a_table_it_purges_on_a_database_without_core_tables(): void

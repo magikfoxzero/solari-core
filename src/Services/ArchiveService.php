@@ -3,11 +3,15 @@
 namespace NewSolari\Core\Services;
 
 use Illuminate\Database\Connection;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use NewSolari\Core\Entity\DeletionLedger;
 use NewSolari\Core\Events\RecordsPurging;
 use NewSolari\Core\Support\ArrayShape;
@@ -31,10 +35,24 @@ use NewSolari\Core\Support\ArrayShape;
  * A table's own retention period (archive.tables.<table>.retention_days) replaces the global one for
  * that table (since 2026-12-06: retentionDays()).
  *
- * @phpstan-type TableConfig array{priority: int, enabled: bool, cascade: list<string>, scrub: list<string>, retention_days: int|null}
+ * A record's GDPR purge (gdprPurge(), gdprPurgeByUser()) takes what is its own at every depth: its `cascade`
+ * tables' rows and its `purge_with` tables' (table => the columns that name it), each with its own in turn,
+ * and the links that name it; the rows of others that name it in an `unlink` entry's columns lose the
+ * reference. A table with `refuse_purge` (the reason) is never purged. A user's record that another user
+ * takes part in through a `shared_through` table is kept, anonymized (C-GDPR, 2026-12-22), and so is one of a
+ * table whose `kept` says so (system content others see: true, every record; or flag columns, a record with one
+ * of them set; C-GDPR round 3).
+ *
+ * @phpstan-type TableConfig array{priority: int, enabled: bool, cascade: list<string>, scrub: list<string>, retention_days: int|null, purge_with: array<string, list<string>>, unlink: array<string, list<string>>, shared_through: list<string>, refuse_purge: string|null, kept: true|list<string>}
  */
 class ArchiveService
 {
+    /**
+     * What a kept record's NOT NULL creator column names once its creator is erased (gdprKeepShared();
+     * a nullable one is null): the nil UUID, which names no user (record ids are random UUIDs).
+     */
+    public const ERASED_USER = '00000000-0000-0000-0000-000000000000';
+
     /**
      * Archive all eligible records from a specific table.
      *
@@ -239,7 +257,11 @@ class ArchiveService
     }
 
     /**
-     * GDPR: Permanently delete a specific record from both main and archive tables.
+     * GDPR: Permanently delete a specific record from both main and archive tables, with everything that is its
+     * own (gdprPurgeDependants(): its configured dependants at every depth, live and archived, and the links that
+     * name them), after the rows of others that name it lose the reference (archive.tables.<table>.unlink).
+     *
+     * A table whose records are never purged (archive.tables.<table>.refuse_purge) answers why, deleting nothing.
      *
      * @param  string  $tableName  The table containing the record
      * @param  string  $recordId  The record_id to purge
@@ -256,14 +278,25 @@ class ArchiveService
                 message: 'GDPR purge is disabled'
             );
         }
+        $refused = $this->getTableConfig($tableName)['refuse_purge'] ?? null;
+        if ($refused !== null) {
+            return new GdprPurgeResult(
+                success: false,
+                mainDeleted: 0,
+                archiveDeleted: 0,
+                cascadeDeleted: 0,
+                message: 'GDPR purge refused: '.$refused
+            );
+        }
 
         $archiveTable = $this->getArchiveTableName($tableName);
-        $mainDeleted = 0;
-        $archiveDeleted = 0;
-        $cascadeDeleted = 0;
+        // the schema's foreign keys (columnsNaming()) are read before the transaction: on SQLite its write
+        // lock was held while every table's keys were read (BACKLOG "LOW, performance (W8A CORE-GDPR")
+        $this->foreignKeysTo($tableName);
+        $this->morphTypes = null;
 
         try {
-            return \NewSolari\Core\Database\WriteLock::transactionOn(DB::connection(), $tableName, 'record_id', function () use ($tableName, $archiveTable, $recordId, &$mainDeleted, &$archiveDeleted, &$cascadeDeleted) {
+            return \NewSolari\Core\Database\WriteLock::transactionOn(DB::connection(), $tableName, 'record_id', function () use ($tableName, $archiveTable, $recordId): GdprPurgeResult {
                 // what the rows stand for outside the database goes too, at once (the files
                 // module's stored bytes: RecordsPurging, 2026-12-06), read while the rows are here
                 event(new RecordsPurging($tableName, 'record_id', $recordId));
@@ -271,18 +304,12 @@ class ArchiveService
                 // Its dependants first: a child's foreign key refuses the record's delete
                 // (file_versions.file_id: every file's purge failed with the keys enforced, until
                 // 2026-12-06), and a key that cascades would drop them unaccounted
-                $config = $this->getTableConfig($tableName);
-
-                foreach ($config['cascade'] ?? [] as $childTable) {
-                    $cascadeDeleted += $this->gdprPurgeCascade($childTable, $tableName, $recordId);
-                }
+                $cascadeDeleted = $this->gdprPurgeDependants($tableName, $recordId);
 
                 // Delete from archive table (if exists)
-                if (Schema::hasTable($archiveTable)) {
-                    $archiveDeleted = DB::table($archiveTable)
-                        ->where('original_record_id', $recordId)
-                        ->delete();
-                }
+                $archiveDeleted = Schema::hasTable($archiveTable)
+                    ? DB::table($archiveTable)->where('original_record_id', $recordId)->delete()
+                    : 0;
 
                 // Delete from main table
                 $mainDeleted = DB::table($tableName)
@@ -323,7 +350,27 @@ class ArchiveService
     }
 
     /**
-     * GDPR: Purge all records created by a specific user.
+     * GDPR: Purge all records created by a specific user, live and archived, each with what is its own
+     * (gdprPurgeDependants(); from the user's archived records too since C-GDPR, 2026-12-22: until then only the
+     * live ones' dependants went, so an archived person's archived addresses stayed, BACKLOG "MEDIUM (REVIEW-CORE2
+     * MEDIUM-2").
+     *
+     * Except a record other users take part in (archive.tables.<table>.shared_through; the owner, 2026-12-21:
+     * "Erasing a rooms creator should anonymize those rooms"): it stays, no longer naming the user
+     * (gdprKeepShared()), and only the user's own rows of its dependants go. Until then erasing a chat room's
+     * creator deleted every member's messages and memberships. Kept too: a record of a table with
+     * archive.tables.<table>.kept (system content others see: an admin's broadcasts, banners, settings, system
+     * and public tags; C-GDPR round 3).
+     *
+     * Then what names the user outside its records (C-GDPR round 2, 2026-12-22; config/archive.php's gdpr keys,
+     * gdprUserDecisions()): the user's own rows of other tables go, live and archived, each with its dependants
+     * (archive.gdpr.user_rows: a membership of another user's room, a received copy, a share given to the user;
+     * user_rows_of_type, by an id beside its type, since C-GDPR round 3: a broadcast to the user alone, the user's
+     * settings; counted in cascadeDeleted); others' rows lose their references to the user (archive.gdpr.user_refs, and every
+     * table's updated_by and deleted_by: gdprAnonymize()); and while a table this purge does not reach
+     * (archive.gdpr.elsewhere, another module's) holds a row naming the user, the purge answers incomplete: success
+     * false, those tables in the message and in GdprPurgeResult::$remaining (gdprRemaining()). Until then those rows
+     * stayed (memberships, reactions, received copies, assignees, every audit column) and the purge answered success.
      *
      * @param  string  $userId  The user's record_id
      * @return GdprPurgeResult Result with deletion counts
@@ -355,22 +402,44 @@ class ArchiveService
             // EntityRelationship's table, so on a database without core's tables the purge failed: "no such
             // table"; BACKLOG "LOW (S-CORE-R2 open item 1)".)
             $tables = array_filter($tables, fn (string $tableName): bool => Schema::hasTable($tableName) && Schema::hasColumn($tableName, 'created_by'), ARRAY_FILTER_USE_KEY);
-            $purge = function () use ($userId, $tables, &$totalMainDeleted, &$totalArchiveDeleted, &$totalCascadeDeleted): GdprPurgeResult {
+            // the schema's foreign keys, before the transaction (gdprPurge())
+            $this->foreignKeysTo('');
+            $this->morphTypes = null;
+            // archive.gdpr's decisions, and the references to empty: every table's updated_by and deleted_by (an
+            // archive table's too), user_refs' columns besides
+            [$userRows, $userRefs, $elsewhere, $typedRows] = self::gdprUserDecisions();
+            $references = [];
+            foreach (Schema::getTables(Schema::getCurrentSchemaListing()) as $info) {
+                $references[$info['name']] = self::AUDIT_REFERENCES;
+            }
+            foreach ($userRefs as $table => $columns) {
+                foreach ([$table, $this->getArchiveTableName($table)] as $name) {
+                    $references[$name] = $columns + self::AUDIT_REFERENCES;
+                }
+            }
+            $purge = function () use ($userId, $tables, $userRows, $typedRows, $references, $elsewhere, &$totalMainDeleted, &$totalArchiveDeleted, &$totalCascadeDeleted): GdprPurgeResult {
                 foreach ($tables as $tableName => $config) {
+                    $archiveTable = $this->getArchiveTableName($tableName);
+                    $recordIds = [];
+                    foreach ([...DB::table($tableName)->where('created_by', $userId)->pluck('record_id')->all(),
+                        ...(Schema::hasTable($archiveTable) ? DB::table($archiveTable)->where('created_by', $userId)->pluck('original_record_id')->all() : [])] as $recordId) {
+                        if (is_string($recordId)) {
+                            $recordIds[] = $recordId;
+                        }
+                    }
+                    // kept (anonymized: no longer created_by the user) before the announcement, which names
+                    // the rows this purge deletes
+                    $kept = $this->gdprKeepShared($tableName, $recordIds, $userId);
+
                     // what the rows stand for outside the database goes too, at once (RecordsPurging)
                     event(new RecordsPurging($tableName, 'created_by', $userId));
 
                     // each purged record's dependants first, whoever made them (their keys refuse
-                    // the record's delete)
-                    foreach ($config['cascade'] as $childTable) {
-                        foreach (DB::table($tableName)->where('created_by', $userId)->pluck('record_id') as $parentId) {
-                            if (is_string($parentId)) {
-                                $totalCascadeDeleted += $this->gdprPurgeCascade($childTable, $tableName, $parentId);
-                            }
-                        }
+                    // the record's delete); a kept record's, the user's own only
+                    foreach ($recordIds as $recordId) {
+                        $totalCascadeDeleted += $this->gdprPurgeDependants($tableName, $recordId,
+                            onlyUser: in_array($recordId, $kept, true) ? $userId : null);
                     }
-
-                    $archiveTable = $this->getArchiveTableName($tableName);
 
                     // Delete from archive table first
                     if (Schema::hasTable($archiveTable)) {
@@ -385,9 +454,38 @@ class ArchiveService
                         ->delete();
                 }
 
+                // the user's own rows of other tables, live and archived, each with its dependants: as the
+                // dependants of the account, by the columns given (gdprPurgeCascade())
+                foreach ($userRows as $table => $columns) {
+                    $totalCascadeDeleted += $this->gdprPurgeCascade($table, 'identity_users', $userId, [], $columns);
+                }
+                // ... and those that name the user by an id beside a type (a broadcast to the user alone)
+                foreach ($typedRows as $table => $byColumn) {
+                    foreach ($byColumn as $column => $types) {
+                        $totalCascadeDeleted += $this->gdprPurgeCascade($table, 'identity_users', $userId, [], [$column], where: $types);
+                    }
+                }
+                // others' rows keep their data and lose the reference
+                foreach ($references as $table => $columns) {
+                    $this->gdprAnonymize($table, $columns, $userId);
+                }
+                $remaining = $this->gdprRemaining($elsewhere, $userId);
+
                 // Log for audit
                 if (config('archive.gdpr.audit_log', true)) {
                     $this->logGdprPurgeByUser($userId, $totalMainDeleted, $totalArchiveDeleted);
+                }
+
+                if ($remaining !== []) {
+                    return new GdprPurgeResult(
+                        success: false,
+                        mainDeleted: $totalMainDeleted,
+                        archiveDeleted: $totalArchiveDeleted,
+                        cascadeDeleted: $totalCascadeDeleted,
+                        message: 'GDPR purge by user incomplete: rows that name the user remain where this purge does not reach: '
+                            .implode('; ', array_map(fn (string $table, array $left): string => "{$table}: {$left[0]} ({$left[1]})", array_keys($remaining), $remaining)),
+                        remaining: array_map(fn (array $left): int => $left[0], $remaining),
+                    );
                 }
 
                 return new GdprPurgeResult(
@@ -398,6 +496,10 @@ class ArchiveService
                     message: 'GDPR purge by user completed successfully'
                 );
             };
+            // No such table, no transaction (REVIEW-GDPR NIT, kept): only a database without core's tables has
+            // none (core's own entity_relationships and record_shares are archive.tables entries with created_by),
+            // and no lock can be named there; every step of $purge() is a delete or an update by the user's id, so
+            // one that fails leaves the others' work to a re-run, which the failed answer asks for.
             $first = array_key_first($tables);
 
             return $first === null ? $purge() : \NewSolari\Core\Database\WriteLock::transactionOn(DB::connection(), $first, 'created_by', $purge);
@@ -863,7 +965,8 @@ class ArchiveService
     }
 
     /**
-     * @param  list<string>  $columns  columnsNaming()'s, never empty: the clause is "any of them is $recordId"
+     * @param  array<int, string>  $columns  columnsNaming()'s (or those of them a table has), never empty: the clause is
+     *                                       "any of them is $recordId"
      * @return \Closure(\Illuminate\Database\Query\Builder): void
      */
     private static function naming(array $columns, string $recordId): \Closure
@@ -1001,46 +1104,436 @@ class ArchiveService
         return ['archived' => $archived, 'failed' => $failed, 'skipped' => $skipped];
     }
 
+    /** The columns that name a row's user: its creator, or the user it is about (a membership's). */
+    private const USER_COLUMNS = ['created_by', 'user_id'];
+
+    /** The columns that name who made, changed or deleted a row (gdprKeepShared()). */
+    private const AUDIT_COLUMNS = ['created_by', 'updated_by', 'deleted_by'];
+
     /**
-     * GDPR cascade deletion for child tables: the rows of $childTable that name the record in a column
-     * columnsNaming() finds (a foreign key to it, or <singular>_id; until 2026-12-21 the naming rule alone,
-     * which missed people's person_id, chat rooms' room_id, prompt chains' chain_id and the like, whose keys
-     * refused the purge: W8A CORE-GDPR), their archive copies, and the archived children of an archived record.
+     * Every table's references to who changed, deleted or archived a row (an archive table's archived_by), emptied
+     * by a user's purge (column => companions).
      */
-    protected function gdprPurgeCascade(string $childTable, string $parentTable, string $parentRecordId): int
+    private const AUDIT_REFERENCES = ['updated_by' => [], 'deleted_by' => [], 'archived_by' => []];
+
+    /**
+     * What a record's GDPR purge deletes before the record itself, counted (C-GDPR, 2026-12-22; BACKLOG "MEDIUM
+     * (REVIEW-CORE2 MEDIUM-1"): its dependant tables' rows (archive.tables.<table>.cascade, found by
+     * columnsNaming(), and .purge_with, by the columns given: rows that are the record's own but no archive's,
+     * such as an account's memberships and tokens), each with its own dependants in turn (gdprPurgeCascade());
+     * then the rows of others that name it lose the reference (.unlink: gdprUnlink()), and the links that name it
+     * go (gdprPurgeLinks()). Until C-GDPR the purge went one level down, so a seat plan's tables and guests stayed
+     * in their archives (or went by ON DELETE CASCADE, uncounted) while it answered success.
+     *
+     * With $onlyUser, a kept record's (gdprKeepShared()): only that user's rows of its dependant tables go, each
+     * with all of its own dependants; the record stays, so the rows naming it and its links stay.
+     *
+     * @param  array<string, array<array-key, string>>  $path  the rows above it, by table (record_id => record_id); the
+     *                                                     record is added here, gdprPurgeCascade() looks a row up
+     */
+    private function gdprPurgeDependants(string $table, string $recordId, array $path = [], ?string $onlyUser = null): int
     {
-        // none for a child table that is not on the database (no key is from it, it has no column)
-        $columns = $this->columnsNaming($childTable, $parentTable);
-        if ($columns === []) {
-            return 0;
+        $path[$table][$recordId] = $recordId;
+        $config = $this->getTableConfig($table);
+        $children = [];
+        foreach ($config['cascade'] ?? [] as $childTable) {
+            $children[] = [$childTable, null];
+        }
+        foreach ($config['purge_with'] ?? [] as $childTable => $columns) {
+            $children[] = [$childTable, $columns];
+        }
+        $deleted = 0;
+        foreach ($children as [$childTable, $columns]) {
+            $deleted += $this->gdprPurgeCascade($childTable, $table, $recordId, $path, $columns, $onlyUser);
+        }
+        if ($onlyUser !== null) {
+            return $deleted;
+        }
+        foreach ($config['unlink'] ?? [] as $otherTable => $columns) {
+            $this->gdprUnlink($otherTable, $columns, $recordId);
         }
 
-        $deleted = 0;
+        return $deleted + $this->gdprPurgeLinks($table, $recordId);
+    }
+
+    /**
+     * GDPR cascade deletion for one dependant table of a record: the rows of $childTable that name it in $columns
+     * (a purge_with entry's) or in a column columnsNaming() finds (a foreign key to it, or <singular>_id; until
+     * 2026-12-21 the naming rule alone, which missed people's person_id, chat rooms' room_id, prompt chains'
+     * chain_id and the like, whose keys refused the purge: W8A CORE-GDPR), live and archived: the archived
+     * children of a live or archived record (a child archive that has the column) and the archive copies of the
+     * live ones. Each such row's own dependants go first (gdprPurgeDependants()), a row already on $path excepted:
+     * a cycle of cascade config ends at the row it met on the way down. With $onlyUser, only that user's rows
+     * (gdprOwnRows()); with $where, only the rows, live and archived, whose columns hold those values (a user's
+     * rows of archive.gdpr.user_rows_of_type: target_type 'user').
+     *
+     * @param  array<string, array<array-key, string>>  $path  the record and the rows above it (gdprPurgeDependants())
+     * @param  list<string>|null  $columns  the columns that name the record (null: columnsNaming()'s)
+     * @param  array<string, string>  $where  column => value
+     */
+    private function gdprPurgeCascade(string $childTable, string $parentTable, string $parentRecordId, array $path, ?array $columns = null, ?string $onlyUser = null, array $where = []): int
+    {
+        // none for a child table that is not on the database (no key is from it, it has no column)
+        $columns ??= $this->columnsNaming($childTable, $parentTable);
+        if ($columns === [] || ! Schema::hasTable($childTable)) {
+            return 0;
+        }
         $childArchiveTable = $this->getArchiveTableName($childTable);
+        $archiveColumns = self::columnsOf($childArchiveTable, $columns);
+        $keyed = Schema::hasColumn($childTable, 'record_id');
+        $live = fn (): Builder => self::gdprOwnRows(DB::table($childTable)->where(self::naming($columns, $parentRecordId))->where($where), $childTable, $onlyUser);
+        $archived = fn (): Builder => self::gdprOwnRows(DB::table($childArchiveTable)->where(self::naming($archiveColumns, $parentRecordId))->where($where), $childArchiveTable, $onlyUser);
 
-        if (Schema::hasTable($childArchiveTable)) {
-            $childRecordIds = DB::table($childTable)->where(self::naming($columns, $parentRecordId))->pluck('record_id')->toArray();
-
-            if (! empty($childRecordIds)) {
-                $deleted += DB::table($childArchiveTable)
-                    ->whereIn('original_record_id', $childRecordIds)
-                    ->delete();
+        $childIds = [];
+        foreach ([...($keyed ? $live()->pluck('record_id')->all() : []), ...($archiveColumns !== [] ? $archived()->pluck('original_record_id')->all() : [])] as $childId) {
+            if (is_string($childId)) {
+                $childIds[] = $childId;
             }
-            // and the archived children of an archived record, which the child table no longer
-            // names (an archived file's versions were left in file_versions_archive, 2026-12-06)
+        }
+        $deleted = 0;
+        foreach ($childIds as $childId) {
+            if (! isset($path[$childTable][$childId])) {
+                $deleted += $this->gdprPurgeDependants($childTable, $childId, $path);
+            }
+        }
+
+        if ($keyed && Schema::hasTable($childArchiveTable)) {
+            $deleted += DB::table($childArchiveTable)->whereIn('original_record_id', $live()->select('record_id'))->delete();
+        }
+        if ($archiveColumns !== []) {
+            $deleted += $archived()->delete();
+        }
+
+        return $deleted + $live()->delete();
+    }
+
+    /**
+     * $query limited to $onlyUser's rows of $table: those whose creator or user (USER_COLUMNS, the ones $table
+     * has) names the user, none when it has neither; $query itself without a user.
+     */
+    private static function gdprOwnRows(Builder $query, string $table, ?string $onlyUser): Builder
+    {
+        if ($onlyUser === null) {
+            return $query;
+        }
+        $users = self::columnsOf($table, self::USER_COLUMNS);
+        if ($users === []) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        return $query->where(function (Builder $q) use ($users, $onlyUser): void {
+            foreach ($users as $column) {
+                $q->orWhere($column, $onlyUser);
+            }
+        });
+    }
+
+    /**
+     * Those of $columns that $table has (none of a table not on the database). A query must not name another: on
+     * SQLite a double-quoted name that is no column is a string, so a condition on it is silently false.
+     *
+     * @param  array<int, string>  $columns
+     * @return array<int, string>
+     */
+    private static function columnsOf(string $table, array $columns): array
+    {
+        return array_filter($columns, fn (string $column): bool => Schema::hasColumn($table, $column));
+    }
+
+    /**
+     * The rows of $table, and of its archive, that name the purged record in $columns lose the reference
+     * (archive.tables.<table>.unlink: rows of others that keep their data, such as another user's fork of a
+     * purged prompt: prompts.forked_from, a restrict key, refused every purge of a forked prompt until C-GDPR).
+     *
+     * @param  list<string>  $columns
+     */
+    private function gdprUnlink(string $table, array $columns, string $recordId): void
+    {
+        foreach ([$table, $this->getArchiveTableName($table)] as $name) {
             foreach ($columns as $column) {
-                if (Schema::hasColumn($childArchiveTable, $column)) {
-                    $deleted += DB::table($childArchiveTable)->where($column, $parentRecordId)->delete();
+                if (Schema::hasColumn($name, $column)) {
+                    DB::table($name)->where($column, $recordId)->update([$column => null]);
+                }
+            }
+        }
+    }
+
+    /**
+     * The links that name a purged row, deleted and counted (W8A CORE-GDPR b, C-GDPR 2026-12-22): the
+     * entity_relationships rows (either end) and record_shares rows, live and archived, whose type names the row's
+     * table (morphTypesOf()) and whose id is its record_id. Those tables are polymorphic, with no foreign key, so
+     * no cascade could reach them: a purged person's or task's relationships and shares stayed.
+     */
+    private function gdprPurgeLinks(string $table, string $recordId): int
+    {
+        $types = $this->morphTypesOf($table);
+        if ($types === []) {
+            return 0;
+        }
+        $deleted = 0;
+        foreach ($this->morphTypes['links'] ?? [] as $links => $ends) {
+            $deleted += DB::table($links)->where(function (Builder $q) use ($ends, $types, $recordId): void {
+                foreach ($ends as [$typeColumn, $idColumn]) {
+                    $q->orWhere(fn (Builder $end): Builder => $end->whereIn($typeColumn, $types)->where($idColumn, $recordId));
+                }
+            })->delete();
+        }
+
+        return $deleted;
+    }
+
+    /**
+     * The link tables: each end's type and id columns.
+     *
+     * @var array<string, list<array{string, string}>>
+     */
+    private const LINKS = [
+        'entity_relationships' => [['source_type', 'source_id'], ['target_type', 'target_id']],
+        'record_shares' => [['shareable_type', 'shareable_id']],
+    ];
+
+    /**
+     * Read once per purge (gdprPurge(), gdprPurgeByUser() reset it): the link tables on the database (LINKS, and
+     * their archives) with their ends, and the types they store, by the table each names.
+     *
+     * @var array{links: array<string, list<array{string, string}>>, types: array<string, list<string>>}|null
+     */
+    private ?array $morphTypes = null;
+
+    /**
+     * The types under which the link tables store a row of $table: each type stored there that names $table - a
+     * registered entity type (entity_type_registry, which HasUnifiedRelationships::getEntityType() prefers), a
+     * morph-map alias ('person' and 'people' for Person), or a model class's name (a model in no morph map).
+     *
+     * @return list<string>
+     */
+    private function morphTypesOf(string $table): array
+    {
+        if ($this->morphTypes === null) {
+            $registry = Schema::hasTable('entity_type_registry') ? DB::table('entity_type_registry')->pluck('table_name', 'type_key')->all() : [];
+            $links = [];
+            $types = [];
+            foreach (self::LINKS as $linkTable => $ends) {
+                foreach ([$linkTable, $this->getArchiveTableName($linkTable)] as $name) {
+                    if (Schema::hasTable($name)) {
+                        $links[$name] = $ends;
+                        foreach ($ends as [$typeColumn]) {
+                            $types = self::withStoredTypes($types, DB::table($name)->distinct()->pluck($typeColumn)->all(), $registry);
+                        }
+                    }
+                }
+            }
+            $this->morphTypes = ['links' => $links, 'types' => $types];
+        }
+
+        return $this->morphTypes['types'][$table] ?? [];
+    }
+
+    /**
+     * $types with each of $stored (the distinct values of a link table's type column) that names a table added
+     * under that table: a registered type's table, else its model's (tableOfType()); a type of no table is left
+     * out. (A type stored in two columns is listed twice: the purge's whereIn() is the same.)
+     *
+     * @param  array<string, list<string>>  $types
+     * @param  array<mixed>  $stored
+     * @param  array<mixed>  $registry  entity_type_registry's table_name by type_key
+     * @return array<string, list<string>>
+     */
+    private static function withStoredTypes(array $types, array $stored, array $registry): array
+    {
+        foreach ($stored as $type) {
+            if (is_string($type)) {
+                $named = $registry[$type] ?? self::tableOfType($type);
+                if (is_string($named)) {
+                    $types[$named][] = $type;
                 }
             }
         }
 
-        // Delete from child main table
-        $deleted += DB::table($childTable)
-            ->where(self::naming($columns, $parentRecordId))
-            ->delete();
+        return $types;
+    }
 
-        return $deleted;
+    /**
+     * The table of the model a stored morph type names (the morph map's class, or the type itself as a class
+     * name), or null: no model. A type that is no class name is never autoloaded (the routes store a type the
+     * morph map does not know as it was sent: HasUnifiedRelationships::storedEntityType()); PHP 8.3 itself keeps
+     * a name with a '.' or a '/' from the autoloaders, not one with a leading digit, a trailing backslash or a
+     * non-ASCII byte.
+     */
+    private static function tableOfType(string $type): ?string
+    {
+        $class = Relation::getMorphedModel($type) ?? $type;
+        if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*(\\\\[A-Za-z_][A-Za-z0-9_]*)*$/', $class) !== 1 || ! is_subclass_of($class, Model::class)) {
+            return null;
+        }
+
+        return (new $class)->getTable();
+    }
+
+    /**
+     * The user's records of $table that another user takes part in, kept by the user's purge (the owner,
+     * 2026-12-21: "Erasing a rooms creator should anonymize those rooms"; BACKLOG "DECIDED (owner"): a row of a
+     * table archive.tables.<table>.shared_through names (chat_rooms: chat_room_members), live or archived, names
+     * the record with another user as its creator or user (USER_COLUMNS). Each is anonymized: its created_by,
+     * updated_by and deleted_by (AUDIT_COLUMNS), live and archived, that name the user are null, or ERASED_USER
+     * where the column is NOT NULL. A record only the user takes part in is not kept: it goes with everything in it.
+     * Kept the same way: every record of a table whose archive.tables.<table>.kept is true (broadcasts, login
+     * banners, settings: system content others see) and one with a flag column of `kept` set (a system or public
+     * tag), live or archived (C-GDPR round 3, the coordinator's ruling after the owner's rule for rooms; until then
+     * an admin's erasure deleted them).
+     *
+     * @param  list<string>  $recordIds  the user's records of $table, live and archived
+     * @return list<string> the kept ones
+     */
+    private function gdprKeepShared(string $table, array $recordIds, string $userId): array
+    {
+        $config = $this->getTableConfig($table);
+        $through = $config['shared_through'] ?? [];
+        $keep = $config['kept'] ?? [];
+        $kept = [];
+        foreach ($recordIds as $recordId) {
+            if ($keep === true || $this->flagged($table, $keep, $recordId) || $this->takenPartInByAnother($table, $through, $recordId, $userId)) {
+                foreach ([$table => 'record_id', $this->getArchiveTableName($table) => 'original_record_id'] as $name => $key) {
+                    foreach (Schema::getColumns($name) as $column) {
+                        if (in_array($column['name'], self::AUDIT_COLUMNS, true)) {
+                            DB::table($name)->where($key, $recordId)->where($column['name'], $userId)
+                                ->update([$column['name'] => $column['nullable'] ? null : self::ERASED_USER]);
+                        }
+                    }
+                }
+                $kept[] = $recordId;
+            }
+        }
+
+        return $kept;
+    }
+
+    /**
+     * Whether $table's record $recordId, live or archived, has one of the $flags columns set (those the table has).
+     *
+     * @param  list<string>  $flags
+     */
+    private function flagged(string $table, array $flags, string $recordId): bool
+    {
+        foreach ([$table => 'record_id', $this->getArchiveTableName($table) => 'original_record_id'] as $name => $key) {
+            $set = self::columnsOf($name, $flags);
+            if ($set !== [] && DB::table($name)->where($key, $recordId)->where(function (Builder $q) use ($set): void {
+                foreach ($set as $flag) {
+                    $q->orWhere($flag, true);
+                }
+            })->exists()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a row of one of the $through tables (or of its archive) names $table's record $recordId with a creator
+     * or user other than $userId.
+     *
+     * @param  list<string>  $through
+     */
+    private function takenPartInByAnother(string $table, array $through, string $recordId, string $userId): bool
+    {
+        foreach ($through as $members) {
+            $columns = $this->columnsNaming($members, $table);
+            foreach ([$members, $this->getArchiveTableName($members)] as $name) {
+                $naming = self::columnsOf($name, $columns);
+                $users = self::columnsOf($name, self::USER_COLUMNS);
+                if ($naming !== [] && $users !== [] && DB::table($name)->where(self::naming($naming, $recordId))
+                    ->where(function (Builder $q) use ($users, $userId): void {
+                        foreach ($users as $column) {
+                            $q->orWhere($column, '!=', $userId);
+                        }
+                    })->exists()) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * archive.gdpr's decisions for a user's purge beyond the user's records (C-GDPR round 2; config/archive.php):
+     * user_rows (table => columns), user_refs (table => column => companions), elsewhere (groups of a reason and
+     * table => columns) and user_rows_of_type (table => column => type column => type; C-GDPR round 3), each none
+     * when not given. Our own config: an entry of the wrong shape is a MalformedDataException naming it.
+     *
+     * @return array{array<string, list<string>>, array<string, array<string, list<string>>>, list<array{string, array<string, list<string>>}>, array<string, array<string, array<string, string>>>}
+     */
+    private static function gdprUserDecisions(): array
+    {
+        $gdpr = ArrayShape::asObject(Config::array('archive.gdpr', []), path: 'archive.gdpr');
+        $refs = [];
+        $map = array_key_exists('user_refs', $gdpr) ? ArrayShape::object($gdpr, 'user_refs') : [];
+        foreach (array_keys($map) as $table) {
+            $refs[$table] = self::columnMap($map, $table);
+        }
+        $elsewhere = [];
+        foreach (array_key_exists('elsewhere', $gdpr) ? ArrayShape::objectList($gdpr, 'elsewhere') : [] as $group) {
+            $elsewhere[] = [ArrayShape::string($group, 'reason'), self::columnMap($group, 'tables')];
+        }
+        $typed = [];
+        $map = array_key_exists('user_rows_of_type', $gdpr) ? ArrayShape::object($gdpr, 'user_rows_of_type') : [];
+        foreach (array_keys($map) as $table) {
+            $byColumn = ArrayShape::object($map, $table);
+            foreach (array_keys($byColumn) as $column) {
+                $types = ArrayShape::object($byColumn, $column);
+                foreach (array_keys($types) as $typeColumn) {
+                    $typed[$table][$column][$typeColumn] = ArrayShape::string($types, $typeColumn);
+                }
+            }
+        }
+
+        return [self::columnMap($gdpr, 'user_rows'), $refs, $elsewhere, $typed];
+    }
+
+    /**
+     * The rows of $table whose $columns name the user keep their data and lose the reference: the column NULL, or
+     * ERASED_USER where it is NOT NULL, and its companions (the name copied beside it) NULL.
+     *
+     * @param  array<string, list<string>>  $columns  column => companions
+     */
+    private function gdprAnonymize(string $table, array $columns, string $userId): void
+    {
+        foreach (Schema::getColumns($table) as $column) {
+            $companions = $columns[$column['name']] ?? null;
+            if ($companions !== null) {
+                DB::table($table)->where($column['name'], $userId)
+                    ->update([$column['name'] => $column['nullable'] ? null : self::ERASED_USER] + array_fill_keys($companions, null));
+            }
+        }
+    }
+
+    /**
+     * The tables this purge does not reach (archive.gdpr.elsewhere) that still hold rows naming the user, live or
+     * archived, by any of the columns given: each with those rows and the reason.
+     *
+     * @param  list<array{string, array<string, list<string>>}>  $elsewhere
+     * @return array<string, array{int, string}>
+     */
+    private function gdprRemaining(array $elsewhere, string $userId): array
+    {
+        $remaining = [];
+        foreach ($elsewhere as [$reason, $tables]) {
+            foreach ($tables as $table => $columns) {
+                $rows = 0;
+                foreach ([$table, $this->getArchiveTableName($table)] as $name) {
+                    $naming = self::columnsOf($name, $columns);
+                    if ($naming !== []) {
+                        $rows += DB::table($name)->where(self::naming($naming, $userId))->count();
+                    }
+                }
+                if ($rows > 0) {
+                    $remaining[$table] = [$rows, $reason];
+                }
+            }
+        }
+
+        return $remaining;
     }
 
     /**
@@ -1052,18 +1545,13 @@ class ArchiveService
     }
 
     /**
-     * Get the parent foreign key column name.
+     * The naming convention's column for a parent: its table's English singular and _id (tasks: task_id,
+     * entities: entity_id, addresses: address_id, people: person_id; Str::singular since C-GDPR, 2026-12-22:
+     * until then every trailing s was trimmed, addresses: addresse_id; BACKLOG "LOW, latent (W8A CORE-GDPR").
      */
     protected function getParentForeignKey(string $parentTable): string
     {
-        // Convert plural table name to singular and add _id
-        // e.g., tasks -> task_id, entities -> entity_id
-        $singular = rtrim($parentTable, 's');
-        if (str_ends_with($parentTable, 'ies')) {
-            $singular = substr($parentTable, 0, -3).'y';
-        }
-
-        return $singular.'_id';
+        return Str::singular($parentTable).'_id';
     }
 
     /**
@@ -1119,7 +1607,7 @@ class ArchiveService
 
     /**
      * archive.tables, every entry read with its defaults (priority 99, enabled, no cascade, nothing
-     * scrubbed). Our own config: an entry of the wrong shape is a MalformedDataException naming it
+     * scrubbed, nothing purged with it or unlinked, shared through nothing, purged, none kept). Our own config: an entry of the wrong shape is a MalformedDataException naming it
      * (a logged 500).
      *
      * @return array<string, TableConfig>
@@ -1136,10 +1624,32 @@ class ArchiveService
                 'cascade' => array_key_exists('cascade', $entry) ? ArrayShape::stringList($entry, 'cascade') : [],
                 'scrub' => array_key_exists('scrub', $entry) ? ArrayShape::stringList($entry, 'scrub') : [],
                 'retention_days' => ArrayShape::intOrNull($entry, 'retention_days'),
+                'purge_with' => self::columnMap($entry, 'purge_with'),
+                'unlink' => self::columnMap($entry, 'unlink'),
+                'shared_through' => array_key_exists('shared_through', $entry) ? ArrayShape::stringList($entry, 'shared_through') : [],
+                'refuse_purge' => ArrayShape::stringOrNull($entry, 'refuse_purge'),
+                'kept' => ($entry['kept'] ?? null) === true ?: (array_key_exists('kept', $entry) ? ArrayShape::stringList($entry, 'kept') : []),
             ];
         }
 
         return $configured;
+    }
+
+    /**
+     * An entry's table => columns map (purge_with, unlink); none when it has no such key.
+     *
+     * @param  array<string, mixed>  $entry
+     * @return array<string, list<string>>
+     */
+    private static function columnMap(array $entry, string $key): array
+    {
+        $map = array_key_exists($key, $entry) ? ArrayShape::object($entry, $key) : [];
+        $columns = [];
+        foreach (array_keys($map) as $table) {
+            $columns[$table] = ArrayShape::stringList($map, $table);
+        }
+
+        return $columns;
     }
 
     /**
