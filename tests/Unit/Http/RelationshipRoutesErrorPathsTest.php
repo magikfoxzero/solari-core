@@ -59,7 +59,7 @@ class RelationshipRoutesErrorPathsTest extends TestCase
     }
 
     /** @param  list<string>  $args */
-    #[DataProvider('actions')]
+    #[DataProvider('actions', validateArgumentCount: false)]
     public function test_a_record_the_lookup_does_not_find_is_a_404(string $method, array $args): void
     {
         foreach ([null, new ModelNotFoundException('No query results')] as $lookup) {
@@ -72,7 +72,7 @@ class RelationshipRoutesErrorPathsTest extends TestCase
     }
 
     /** @param  list<string>  $args */
-    #[DataProvider('actions')]
+    #[DataProvider('actions', validateArgumentCount: false)]
     public function test_a_refusal_raised_inside_is_passed_on_unchanged(string $method, array $args): void
     {
         $refusals = [

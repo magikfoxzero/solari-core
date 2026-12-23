@@ -55,7 +55,7 @@ class BooleanFilterTest extends TestCase
         $this->assertSame($names, BooleanFilter::parse($value));
         $this->assertSame($matchesNothing, BooleanFilter::matchesNothing($value));
 
-        $query = self::query();
+        $query = self::rows();
         $this->assertSame($names, BooleanFilter::wanted($query, $value), 'wanted() names the boolean to filter by');
         $this->assertSame(
             $matchesNothing ? [['type' => 'raw', 'sql' => '1 = 0', 'boolean' => 'and']] : [],
@@ -65,7 +65,7 @@ class BooleanFilterTest extends TestCase
     }
 
     /** @return Builder<Model> */
-    private static function query(): Builder
+    private static function rows(): Builder
     {
         $model = new class extends Model
         {

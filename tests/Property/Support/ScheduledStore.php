@@ -96,6 +96,11 @@ final class ScheduledStore implements Store
         return $this->command(fn () => $this->inner->forever($key, $value));
     }
 
+    public function touch($key, $seconds)
+    {
+        return $this->command(fn () => $this->inner->touch($key, $seconds));
+    }
+
     public function forget($key)
     {
         return $this->command(fn () => $this->inner->forget($key));

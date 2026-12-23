@@ -230,7 +230,7 @@ class WriteLockTransactionTest extends TestCase
             'select * from "wlt_items" where "wlt_items"."record_id" = \'i1\' limit 1',
             'update "cache" set "key" = "key" where 0 = 1',
             'update "jobs" set "id" = "id" where 0 = 1',
-            'select count(*) as aggregate from "wlt_items"',
+            'select count(*) as "aggregate" from "wlt_items"',
         ], $sqlite);
         $this->assertSame(['select * from `wlt_items` where `wlt_items`.`record_id` = \'i1\' limit 1 for update'], $mysql);
     }

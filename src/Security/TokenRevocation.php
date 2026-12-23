@@ -110,7 +110,8 @@ final class TokenRevocation
     /**
      * True when the token belongs to a session that began before $cutoff (the user's
      * tokens_valid_after). Uses original_iat — the session start, carried across refreshes — and
-     * falls back to iat. A token with no issue time at all is treated as before the cut-off.
+     * falls back to iat. A token with no issue time at all, or one that is no time (1e30), is treated as
+     * before the cut-off.
      * Instants are compared: a string cut-off without an offset is the column's UTC text.
      *
      * @param  array<string, mixed>|object  $payload
@@ -124,11 +125,9 @@ final class TokenRevocation
 
         $payload = (array) $payload;
         $issued = $payload['original_iat'] ?? $payload['iat'] ?? null;
-        if (! is_numeric($issued)) {
-            return true;
-        }
+        $issuedAt = is_numeric($issued) ? \NewSolari\Core\Support\Seconds::orNull($issued) : null;
 
-        return (int) $issued < $cut;
+        return $issuedAt === null || $issuedAt < $cut;
     }
 
     /**
@@ -150,7 +149,7 @@ final class TokenRevocation
         return match (true) {
             $cutoff instanceof \DateTimeInterface => $cutoff->getTimestamp(),
             is_int($cutoff) => $cutoff,
-            is_numeric($cutoff) => (int) $cutoff,
+            is_numeric($cutoff) => \NewSolari\Core\Support\Seconds::of($cutoff),
             is_string($cutoff) => Carbon::parse($cutoff, 'UTC')->getTimestamp(),
             default => throw new \InvalidArgumentException('A session cut-off is a date-time, an epoch or its text, '.get_debug_type($cutoff).' given'),
         };

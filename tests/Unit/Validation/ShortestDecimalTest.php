@@ -77,7 +77,7 @@ class ShortestDecimalTest extends TestCase
 
         // the two notations of that decimal: PHP's own (%H) and plain; the shorter, plain on a tie
         $php = sprintf("%.{$digits}H", $value);
-        $plain = $value == 0 ? $text : (string) BigDecimal::of($php)->stripTrailingZeros();
+        $plain = $value == 0 ? $text : (string) BigDecimal::of($php)->strippedOfTrailingZeros();
         $this->assertSame(strlen($plain) <= strlen($php) ? $plain : $php, $text, "{$value}: PHP's {$php}, plain {$plain}");
     }
 

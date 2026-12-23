@@ -4,11 +4,15 @@
     "type": "library",
     "license": "proprietary",
     "require": {
-        "php": "^8.2",
+        "php": "^8.5",
         "ext-intl": "*",
-        "laravel/framework": "^12.0",
+        "brick/math": "^0.14.8",
+        "laravel/framework": "^13.0",
         "firebase/php-jwt": "^7.0",
         "ezyang/htmlpurifier": "^4.19"
+    },
+    "conflict": {
+        "guzzlehttp/guzzle": ">=8.0"
     },
     "autoload": {
         "psr-4": {

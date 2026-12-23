@@ -371,7 +371,7 @@ class CsvExportPropertyTest extends PropertyTestCase
         return match (true) {
             $value === null, $value === false => '',
             $value === true => '1',
-            default => (string) $value,
+            default => (is_float($value) && is_nan($value) ? 'NAN' : (string) $value),
         };
     }
 

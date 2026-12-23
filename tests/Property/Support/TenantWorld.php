@@ -534,7 +534,7 @@ final class TenantWorld
         // No row references itself, and no two columns name the same row (a folder that is its own
         // parent, a task that depends on itself: hierarchy walks would loop on what the API's
         // NotCircularReference rules never let in).
-        $seen = [$row['record_id'] ?? null => true];
+        $seen = [$row['record_id'] ?? '' => true];
         foreach ($row as $column => $value) {
             if ($column === 'record_id' || $column === 'id' || $column === 'partition_id' || ! is_string($value) || ! self::looksLikeId($value)) {
                 continue;

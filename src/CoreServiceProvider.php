@@ -38,8 +38,9 @@ class CoreServiceProvider extends ServiceProvider
         $this->app->extend('cache', function (\Illuminate\Cache\CacheManager $cache): \Illuminate\Cache\CacheManager {
             return $cache->extend('database', fn (\Illuminate\Contracts\Foundation\Application $app, array $config): \Illuminate\Cache\Repository => Database\LockFirstDatabaseStore::repository($cache, $app, $config));
         });
-        $this->app->extend('queue', function (\Illuminate\Queue\QueueManager $queue): \Illuminate\Queue\QueueManager {
-            $queue->extend('database', fn (): Database\LockFirstDatabaseConnector => new Database\LockFirstDatabaseConnector($this->app->make(\Illuminate\Database\ConnectionResolverInterface::class)));
+        $this->app->extend('queue', function (\Illuminate\Queue\QueueManager $queue, \Illuminate\Contracts\Foundation\Application $app): \Illuminate\Queue\QueueManager {
+            // ($app, not $this->app: Laravel 13 binds an extend() callback to the manager)
+            $queue->extend('database', static fn (): Database\LockFirstDatabaseConnector => new Database\LockFirstDatabaseConnector($app->make(\Illuminate\Database\ConnectionResolverInterface::class)));
 
             return $queue;
         });

@@ -48,7 +48,6 @@ class BaseControllerIdempotentTest extends TestCase
 
         $this->controller = new BaseController();
         $this->idempotent = new ReflectionMethod(BaseController::class, 'idempotent');
-        $this->idempotent->setAccessible(true);
 
         // Make sure no key bleeds between tests.
         Cache::flush();

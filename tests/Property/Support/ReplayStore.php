@@ -124,6 +124,11 @@ final class ReplayStore implements Store
         return $this->command($key, fn () => $this->inner->forever($key, $value));
     }
 
+    public function touch($key, $seconds)
+    {
+        return $this->command($key, fn () => $this->inner->touch($key, $seconds));
+    }
+
     public function forget($key)
     {
         return $this->command($key, fn () => $this->inner->forget($key));

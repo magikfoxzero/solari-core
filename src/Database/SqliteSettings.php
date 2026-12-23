@@ -16,9 +16,10 @@ namespace NewSolari\Core\Database;
  *   - busy_timeout 5000: a writer waits up to 5 s for another's write lock (WriteLock) before it fails;
  *   - journal_mode wal: readers never block the writer, nor the writer them;
  *   - synchronous normal: what WAL makes safe against a crash of the process (not of the machine);
- *   - transaction_mode DEFERRED: read by Laravel only on PHP 8.4 and later
- *     (Illuminate\Database\SQLiteConnection); below that every transaction is PDO's DEFERRED one
- *     whatever it says. It is not the cure for a read-then-write transaction: WriteLock is.
+ *   - transaction_mode DEFERRED: Laravel begins each transaction in this mode (since PHP 8.4,
+ *     Illuminate\Database\SQLiteConnection). IMMEDIATE would make a transaction that only reads hold up
+ *     every writer, and fail in a way no retry catches; what cures a read-then-write transaction is
+ *     WriteLock, whose docblock has the measurements.
  *
  * There is deliberately no generic "overrides" argument: a config could set a pragma through it and
  * pass the drift check. The one other value anything needs is a probe's second connection's shorter

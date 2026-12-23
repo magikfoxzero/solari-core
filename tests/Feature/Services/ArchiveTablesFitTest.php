@@ -278,7 +278,7 @@ class ArchiveTablesFitTest extends TestCase
         }
         if (preg_match('/^enum\((.*)\)$/', $type, $m) === 1) {
             $longest = 0;
-            foreach (str_getcsv($m[1], ',', "'") as $value) {
+            foreach (str_getcsv($m[1], ',', "'", '\\') as $value) {
                 $longest = max($longest, mb_strlen((string) $value));
             }
 

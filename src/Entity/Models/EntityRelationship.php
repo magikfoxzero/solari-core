@@ -244,6 +244,7 @@ class EntityRelationship extends BaseEntity
      * Scope a query to order by priority.
      *
      * @param  Builder<self>  $query
+     * @param  'asc'|'desc'  $direction
      * @return Builder<self>
      */
     public function scopeOrderByPriority(Builder $query, string $direction = 'desc'): Builder

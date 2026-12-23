@@ -37,7 +37,6 @@ class PartitionScopeHeadersTest extends TestCase
         $this->app->instance('request', $request);
 
         $method = new ReflectionMethod(PartitionScope::class, 'resolvePartitionId');
-        $method->setAccessible(true);
 
         return $method->invoke(new PartitionScope);
     }
@@ -93,7 +92,6 @@ class PartitionScopeHeadersTest extends TestCase
 
         try {
             $method = new ReflectionMethod(PartitionScope::class, 'resolvePartitionId');
-            $method->setAccessible(true);
             $this->assertSame('from-job', $method->invoke(new PartitionScope));
         } finally {
             Context::forget('partition_id');

@@ -103,9 +103,9 @@ class SecurityMiddlewareRequestChecksTest extends TestCase
     {
         $refused = [
             'text/html', 'text/plain; charset=utf-8', 'multipart/form-data garbage', 'application/xml',
-            // a +json type is application/<subtype>+json, the whole type (here in capitals, which
-            // Request::isJson() does not read as JSON)
-            'X-APPLICATION/VND+JSON', 'APPLICATION/VND+JSONX',
+            // a +json type is application/<subtype>+json, the whole type: Request::isJson(), which
+            // finds '+json' or '/json' anywhere (a parameter too), decides nothing here
+            'X-APPLICATION/VND+JSON', 'APPLICATION/VND+JSONX', 'x-application/vnd+json', 'text/plain; a=/json',
         ];
         foreach ($refused as $type) {
             $response = $this->send('POST', '/api/notes', ['CONTENT_TYPE' => $type], '<x/>');

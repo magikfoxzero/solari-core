@@ -23,9 +23,17 @@ use Illuminate\Database\Eloquent\Model;
  * for DB::transaction(), WriteLock::begin() for DB::beginTransaction(), or takeFirst(), takeFirstOn()
  * or lockIfLive() (SoftDeletes; it calls takeFirst() first) as its first statement - or is ACCOUNTED in
  * the guard with a reason. Write-first ones too: one no-op UPDATE, and nesting needs no analysis (when
- * every outermost transaction locks first, no inner one sits behind a read). Not a cure: the config's
- * transaction_mode, which Laravel reads only on PHP 8.4+ (below it every transaction is PDO's DEFERRED;
- * the containers run 8.3), nor a retry (Laravel retries only the outermost, and repeats the callback).
+ * every outermost transaction locks first, no inner one sits behind a read). Not a cure: a retry (Laravel
+ * retries only the outermost, and repeats the callback). Nor the config's transaction_mode, though PHP 8.5
+ * makes it work: Laravel reads it from PHP 8.4 (`BEGIN IMMEDIATE TRANSACTION`), and IMMEDIATE does end the
+ * read-then-write failure. Measured with two processes on PHP 8.5.14 (2026-12-23), it stays DEFERRED because
+ * IMMEDIATE
+ *   - locks for every transaction, one that only reads too: another connection's write waited 530 ms for a
+ *     500 ms read-only transaction, 2 ms under DEFERRED;
+ *   - fails at the BEGIN when busy_timeout runs out, before the callback, as a bare PDOException: no
+ *     QueryException, and $attempts does not retry it, where the failure of this lock's UPDATE is retried;
+ *   - is Laravel's alone: a transaction PDO begins (PDO::beginTransaction()) stays DEFERRED;
+ *   - and says nothing at the site, where the rule below can be checked.
  *
  * It relies on SQLite taking its write lock for an UPDATE whose WHERE is constant false (a write
  * statement starts a write transaction; nothing promises one that can match no row is never optimised

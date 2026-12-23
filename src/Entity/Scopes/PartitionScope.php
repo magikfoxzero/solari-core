@@ -40,6 +40,8 @@ use NewSolari\Core\Security\AllPartitionsForSystemUsers;
  * credentials, a signed link or a webhook signature to get past validation).
  *
  * @see DB-HIGH-002 - Missing Global Partition Scopes
+ *
+ * @implements Scope<Model>
  */
 class PartitionScope implements Scope
 {

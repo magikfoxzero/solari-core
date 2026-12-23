@@ -258,11 +258,6 @@ class SecurityMiddleware
             return null;
         }
 
-        // Fall back to Laravel's isJson() detection
-        if ($request->isJson()) {
-            return null;
-        }
-
         // The request has content (an empty body returned above) with no accepted Content-Type
         Log::warning('Invalid Content-Type header', [
             'content_type' => $rawContentType,

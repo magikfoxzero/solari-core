@@ -1004,15 +1004,9 @@ class ArchiveService
             // this connection's schema only (MySQL lists every database's tables without one)
             foreach (Schema::getTables(Schema::getCurrentSchemaListing()) as $info) {
                 $name = $info['name'];
-                // each key: name, columns (a list), foreign_schema, foreign_table, foreign_columns
-                // (a list), on_update, on_delete - the schema builder types it as a plain array
                 foreach (Schema::getForeignKeys($info['schema_qualified_name']) as $key) {
-                    $columns = is_array($key) ? ($key['columns'] ?? null) : null;
-                    $foreignTable = is_array($key) ? ($key['foreign_table'] ?? null) : null;
-                    $foreignColumns = is_array($key) ? ($key['foreign_columns'] ?? null) : null;
-                    if (is_array($columns) && count($columns) === 1 && is_string($columns[0] ?? null)
-                        && is_string($foreignTable) && $foreignColumns === ['record_id']) {
-                        $this->foreignKeys[$foreignTable][] = [$name, $columns[0]];
+                    if (count($key['columns']) === 1 && $key['foreign_columns'] === ['record_id']) {
+                        $this->foreignKeys[$key['foreign_table']][] = [$name, $key['columns'][0]];
                     }
                 }
             }

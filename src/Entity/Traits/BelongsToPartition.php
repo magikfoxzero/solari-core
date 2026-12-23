@@ -31,19 +31,22 @@ trait BelongsToPartition
      */
     public static function bootBelongsToPartition(): void
     {
-        $instance = new static;
+        // What the class declares, read without an instance: Laravel 13 refuses `new static` while the model is
+        // booting. In boot, not in whenBooted(): that runs once the model counts as booted, so a failure there
+        // would leave the model unscoped for the rest of the process; here the boot itself fails.
+        $declared = (new \ReflectionClass(static::class))->getDefaultProperties();
 
         // Allow models to opt out of partition scope by setting $hasPartitionScope = false
         // This is useful for child tables that don't have their own partition_id column
         // (e.g., FileVersion, EntityAddress, TaskChecklist)
-        if (property_exists($instance, 'hasPartitionScope') && $instance->hasPartitionScope === false) {
+        if (($declared['hasPartitionScope'] ?? null) === false) {
             return;
         }
 
         // Check if model actually has partition_id in its fillable or table schema
         // If not, skip adding the scope to prevent SQL errors
-        if (! in_array('partition_id', $instance->getFillable()) &&
-            ! property_exists($instance, 'hasPartitionScope')) {
+        if (! in_array('partition_id', (array) ($declared['fillable'] ?? []), true) &&
+            ! array_key_exists('hasPartitionScope', $declared)) {
             return;
         }
 

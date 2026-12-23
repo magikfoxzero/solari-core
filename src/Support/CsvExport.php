@@ -122,7 +122,8 @@ final class CsvExport
         if ($value instanceof \Stringable) {
             $value = (string) $value; // Carbon dates etc.: fputcsv would cast them the same way
         } elseif (is_float($value) && ! is_finite($value)) {
-            $value = (string) $value; // 'INF', '-INF', 'NAN', as fputcsv writes them
+            // 'INF', '-INF', 'NAN', as fputcsv writes them (NAN spelt out: PHP 8.5 warns on turning it into text)
+            $value = is_nan($value) ? 'NAN' : (string) $value;
         }
 
         if (! is_string($value) || ! self::needsEscape($value)) {
