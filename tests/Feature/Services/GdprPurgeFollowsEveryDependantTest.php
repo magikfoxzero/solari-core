@@ -329,6 +329,68 @@ class GdprPurgeFollowsEveryDependantTest extends TestCase
         $this->assertSame([], $this->ids('record_shares'));
     }
 
+    /** @param \Closure(): mixed $run @return list<string> the link tables whose stored types $run read, a reading of a column each */
+    private static function typeReads(\Closure $run): array
+    {
+        $reads = [];
+        $on = true;
+        DB::connection('gn_a')->listen(function (QueryExecuted $query) use (&$reads, &$on): void {
+            if ($on && preg_match('/^select distinct .*_type.* from .(entity_relationships|record_shares)(_archive)?.$/', $query->sql, $of) === 1) {
+                $reads[] = $of[1].($of[2] ?? '');
+            }
+        });
+        try {
+            $run();
+        } finally {
+            $on = false;
+        }
+
+        return $reads;
+    }
+
+    /** Many records' purges in one run read the stored types once, before the first; the purge after the run reads anew. */
+    #[Test]
+    public function test_a_run_of_purges_reads_the_stored_types_once_and_forgets_them(): void
+    {
+        $this->links();
+        $service = app(ArchiveService::class);
+        $once = ['entity_relationships', 'entity_relationships', 'entity_relationships_archive', 'entity_relationships_archive', 'record_shares', 'record_shares_archive'];
+        $level = null;
+        $answers = null;
+
+        $this->assertSame($once, self::typeReads(function () use ($service, &$level, &$answers, $once): void {
+            $answers = $service->purgingMany(function () use ($service, &$level): array {
+                $level = 'read before the run\'s first purge';
+
+                return [self::typeReads(fn () => $service->gdprPurge('gn_plans', 'p1')), $service->gdprPurge('gn_plans', 'p2')->success];
+            });
+        }));
+        $this->assertSame([[], true], $answers);
+        $this->assertSame(['r12', 'r6', 'r7', 'r8'], $this->ids('entity_relationships'), 'p1\'s links and p2\'s');
+
+        // forgotten: a type first stored after the run is known to the next purge, and to the one after it
+        $this->assertSame($once, self::typeReads(fn () => $service->gdprPurge('gn_plans', 'p3')));
+        DB::connection('gn_a')->table('gn_plans')->insert(['record_id' => 'p4', 'created_by' => 'u1']);
+        $this->assertSame($once, self::typeReads(fn () => $service->gdprPurge('gn_plans', 'p4')));
+    }
+
+    #[Test]
+    public function test_a_run_that_throws_forgets_the_stored_types_too(): void
+    {
+        $service = app(ArchiveService::class);
+        try {
+            $service->purgingMany(fn () => throw new \RuntimeException('stopped'));
+            $this->fail('the run\'s own exception');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('stopped', $e->getMessage());
+        }
+        DB::connection('gn_a')->table('record_shares')->insert(['record_id' => 'h7', 'shareable_type' => 'gn_plan', 'shareable_id' => 'p1', 'created_by' => 'u2']);
+
+        $service->gdprPurge('gn_plans', 'p1');
+
+        $this->assertSame([], $this->ids('record_shares'));
+    }
+
     /** A user's purge reads the stored types anew too: one service, a type first stored after a purge it ran. */
     #[Test]
     public function test_each_users_purge_reads_the_stored_types_anew(): void

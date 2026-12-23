@@ -4,6 +4,7 @@ namespace NewSolari\Core\Deletion;
 
 use NewSolari\Core\Entity\BaseEntity;
 use NewSolari\Core\Plugin\MiniAppBase;
+use NewSolari\Core\Support\GraphemeText;
 
 /**
  * One kind of record "Recently deleted" lists (RecentlyDeleted::TYPES), as this app loads it: the
@@ -36,7 +37,7 @@ final class DeletedType
 
     /**
      * The record's title: the first of the title columns (or joined pair) that is non-empty text,
-     * at most 200 characters; null when none is.
+     * at most 200 characters, cut between two of a reader's characters (GraphemeText); null when none is.
      */
     public function titleOf(BaseEntity $record): ?string
     {
@@ -51,7 +52,7 @@ final class DeletedType
                 }
             }
             if ($parts !== []) {
-                return mb_substr(implode(' ', $parts), 0, 200);
+                return GraphemeText::cut(implode(' ', $parts), 200);
             }
         }
 

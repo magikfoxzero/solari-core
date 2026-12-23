@@ -117,7 +117,8 @@ class ArchiveTablesFitTest extends TestCase
     #[Test]
     public function test_every_archive_table_can_hold_its_tables_rows(): void
     {
-        $tables = array_map('strval', array_keys(config('archive.tables')));
+        // (an entry with enabled false is never archived: it only says what a purge takes, as support_tickets')
+        $tables = array_map('strval', array_keys(array_filter(config('archive.tables'), fn (array $entry): bool => $entry['enabled'] ?? true)));
         $listing = Schema::getTableListing(Schema::getCurrentSchemaName(), false);
         foreach ($listing as $name) {
             if (str_ends_with($name, '_archive') && in_array(substr($name, 0, -8), $listing, true)) {

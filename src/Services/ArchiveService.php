@@ -293,7 +293,9 @@ class ArchiveService
         // the schema's foreign keys (columnsNaming()) are read before the transaction: on SQLite its write
         // lock was held while every table's keys were read (BACKLOG "LOW, performance (W8A CORE-GDPR")
         $this->foreignKeysTo($tableName);
-        $this->morphTypes = null;
+        if (! $this->oneRun) {
+            $this->morphTypes = null;
+        }
 
         try {
             return \NewSolari\Core\Database\WriteLock::transactionOn(DB::connection(), $tableName, 'record_id', function () use ($tableName, $archiveTable, $recordId): GdprPurgeResult {
@@ -1192,6 +1194,10 @@ class ArchiveService
         $live = fn (): Builder => self::gdprOwnRows(DB::table($childTable)->where(self::naming($columns, $parentRecordId))->where($where), $childTable, $onlyUser);
         $archived = fn (): Builder => self::gdprOwnRows(DB::table($childArchiveTable)->where(self::naming($archiveColumns, $parentRecordId))->where($where), $childArchiveTable, $onlyUser);
 
+        if ($childTable === 'notifications') {
+            return $this->gdprPurgeNotifications($live(), $path);
+        }
+
         $childIds = [];
         foreach ([...($keyed ? $live()->pluck('record_id')->all() : []), ...($archiveColumns !== [] ? $archived()->pluck('original_record_id')->all() : [])] as $childId) {
             if (is_string($childId)) {
@@ -1213,6 +1219,43 @@ class ArchiveService
         }
 
         return $deleted + $live()->delete();
+    }
+
+    /**
+     * gdprPurgeCascade() for notifications, which no archive holds. They are read without a lock and deleted by their
+     * keys: a ticket's are found by source_id, which has no index, and a DELETE by it locked every notification and
+     * every gap until the whole erasure committed (batch E, REVIEW M2). One that changes in between (read, dismissed) is
+     * deleted as it is then; one written in between stays (docs/DEPLOYMENT.md, what an erasure does not reach).
+     *
+     * The unread counts kept of them become stale: whoever asks next gets a recount (NotificationCount::isFresh(), its
+     * STALE; NC-03: no count is served after a change it does not reflect). Each count's row is taken before any of its
+     * user's notifications, and held to the commit, as NotificationCenterService::recounting() takes it: that one then
+     * reads the user's notifications with a lock, so deleting first would have each wait for the other. It holds one
+     * count, and this purge no notification of a user whose count it has not taken.
+     *
+     * @param  array<string, array<array-key, string>>  $path  the rows above them (gdprPurgeDependants())
+     */
+    private function gdprPurgeNotifications(Builder $notifications, array $path): int
+    {
+        $ids = [];
+        $readers = [];
+        foreach ($notifications->get(['record_id', 'partition_id', 'user_id']) as $row) {
+            $ids[] = self::recordIdOf($row);
+            unset($row->record_id);
+            $readers[json_encode($row, JSON_THROW_ON_ERROR)] = get_object_vars($row);
+        }
+        foreach ($readers as $reader) {
+            DB::table('notification_counts')->where($reader)->update(['stale_at' => '2000-01-01 00:00:00']);
+        }
+        $deleted = 0;
+        foreach ($ids as $id) {
+            $deleted += $this->gdprPurgeDependants('notifications', $id, $path);
+        }
+        foreach (array_chunk($ids, 500) as $some) {
+            $deleted += DB::table('notifications')->whereIn('record_id', $some)->delete();
+        }
+
+        return $deleted;
     }
 
     /**
@@ -1301,12 +1344,41 @@ class ArchiveService
     ];
 
     /**
-     * Read once per purge (gdprPurge(), gdprPurgeByUser() reset it): the link tables on the database (LINKS, and
-     * their archives) with their ends, and the types they store, by the table each names.
+     * Read once per purge (gdprPurge(), gdprPurgeByUser() reset it), or per run of purges (purgingMany()): the link
+     * tables on the database (LINKS, and their archives) with their ends, and the types they store, by the table
+     * each names.
      *
      * @var array{links: array<string, list<array{string, string}>>, types: array<string, list<string>>}|null
      */
     private ?array $morphTypes = null;
+
+    /** Whether purgingMany() runs: its purges share $morphTypes. */
+    private bool $oneRun = false;
+
+    /**
+     * Run $purges, many gdprPurge() of one account's records, with the link tables' types read once, before the first
+     * (batch E, 2026-12-22): each purge read them again, two scans of entity_relationships and one of each other link
+     * column, under the record's lock (600 receipts beside 60,000 links: 115 s). They are forgotten when the run ends,
+     * by a throw too, so a queue worker's next purge reads its own. A type stored for the first time while the run goes
+     * on is not known to it: only a link of a kind no row had before, to a record of the account being erased.
+     *
+     * @template T
+     *
+     * @param  \Closure(): T  $purges
+     * @return T
+     */
+    public function purgingMany(\Closure $purges): mixed
+    {
+        $this->morphTypes = null;
+        $this->morphTypesOf('');
+        $this->oneRun = true;
+        try {
+            return $purges();
+        } finally {
+            $this->oneRun = false;
+            $this->morphTypes = null;
+        }
+    }
 
     /**
      * The types under which the link tables store a row of $table: each type stored there that names $table - a

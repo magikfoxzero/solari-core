@@ -793,6 +793,7 @@ class BaseController extends Controller
 
     /**
      * Check if unverified login is allowed system-wide.
+     * (identity's CredentialVerifier::allowUnverifiedLogin() is the same rule, but answers false for a value that does not decrypt.)
      *
      * @return bool True if users can login without verifying email (with warning banner)
      */

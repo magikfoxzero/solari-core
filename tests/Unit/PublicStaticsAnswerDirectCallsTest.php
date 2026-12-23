@@ -127,6 +127,16 @@ class PublicStaticsAnswerDirectCallsTest extends TestCase
         return count(Event::getListeners($event)) - $before;
     }
 
+    /** A long title is cut between two of a reader's characters (GraphemeText), here before a thumb whose skin tone does not fit. */
+    #[Test]
+    public function test_a_deleted_records_long_title_is_not_cut_inside_a_character(): void
+    {
+        $record = new class extends \NewSolari\Core\Entity\BaseEntity {};
+        $record->setRawAttributes(['title' => str_repeat('a', 199)."\u{1F44D}\u{1F3FD} b"]);
+
+        $this->assertSame(str_repeat('a', 199), $this->notesType()->titleOf($record));
+    }
+
     private function notesType(): DeletedType
     {
         $type = RecentlyDeleted::types()['notes'] ?? null;
