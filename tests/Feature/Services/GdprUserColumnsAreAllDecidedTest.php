@@ -99,7 +99,6 @@ class GdprUserColumnsAreAllDecidedTest extends TestCase
             .'(core migration 0001_01_01_0001), which on MySQL cannot hold a record_id and on SQLite would keep one as text; '
             .'sessions start on the web routes only (routes/web.php: the app shell), which sign nobody in (sign-in is by token, on the api routes)',
         'stripe_subscriptions.last_event_id' => "a store event's id",
-        'stripe_subscriptions.stripe_customer_id' => "Stripe's customer id, in a row of iap's (elsewhere, by user_id)",
         'bottle_transactions.reference_id' => "what a transaction is for (BottleTransaction::reference(), a morph), in a row of bottles' purged by its user_id (elsewhere)",
         'user_bottle_preferences.blocked_bottle_types' => 'a list of kinds',
         'youtube_channels.subscriber_count' => 'a count',

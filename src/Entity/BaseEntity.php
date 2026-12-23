@@ -202,10 +202,16 @@ abstract class BaseEntity extends Model
     }
 
     /**
-     * Decrypt sensitive fields.
+     * Decrypt an encrypted attribute's stored text. A value that does not decrypt (stored in
+     * clear, altered so that its MAC fails, or encrypted under a key that is no longer configured)
+     * is an error, never the value: it was returned as stored, so whoever could write the row set
+     * the attribute without the key, and after a key change the ciphertext read back as the value
+     * (CBOM-F8, EncryptedAttributeFailsOpenTest).
      *
      * @param  string|null  $value
      * @return string|null
+     *
+     * @throws \Illuminate\Contracts\Encryption\DecryptException when $value does not decrypt
      */
     protected function decryptField($value)
     {
@@ -213,11 +219,7 @@ abstract class BaseEntity extends Model
             return null;
         }
 
-        try {
-            return Crypt::decryptString($value);
-        } catch (\Exception $e) {
-            return $value;
-        }
+        return Crypt::decryptString($value);
     }
 
     /**

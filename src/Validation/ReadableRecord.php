@@ -21,9 +21,13 @@ use NewSolari\Core\Security\RecordAccess;
  * partition admin, owner, public, or a live share. A record the caller may not read fails with
  * the same message as a missing one, so the rule does not reveal which ids exist.
  *
+ * One partition, for a system user too: they may read every record, but a link shows what it names
+ * to the readers of the record that holds it. (An alsoInHomePartition() for files, removed
+ * 2026-12-22, let a system user link a file of their home partition into another one's record.)
+ *
  *   new ReadableRecord(Budget::class, $user, $partitionId)            // a model this app loads
  *   ReadableRecord::table('files', $user, $partitionId, ['file', 'files'])
- *       ->ownedBy('uploaded_by', 'created_by')->alsoInHomePartition()  // a table only (receipts)
+ *       ->ownedBy('uploaded_by', 'created_by')  // a table only (receipts)
  *   (new ReadableRecord(Prompt::class, ...))->where(fn ($p, $u) => ...)   // an extra condition
  *   (new ReadableRecord(PrivateMessage::class, ...))
  *       ->readableWhen(fn ($m, $u) => $plugin->checkDataAccess($m, $u, 'read'))
@@ -38,8 +42,6 @@ final class ReadableRecord implements ValidationRule
 
     /** @var list<string> */
     private array $shareableTypes = [];
-
-    private bool $homePartitionToo = false;
 
     /** @var list<Closure> */
     private array $conditions = [];
@@ -82,18 +84,6 @@ final class ReadableRecord implements ValidationRule
     public function column(string $column): self
     {
         $this->column = $column;
-
-        return $this;
-    }
-
-    /**
-     * Also accept records in the caller's home partition: /api/files/upload stores a file in the
-     * uploader's home partition, which differs from the request's for a system admin working in
-     * another partition (for everyone else the middleware makes the two the same).
-     */
-    public function alsoInHomePartition(): self
-    {
-        $this->homePartitionToo = true;
 
         return $this;
     }
@@ -152,11 +142,11 @@ final class ReadableRecord implements ValidationRule
             return;
         }
 
-        $partitions = array_values(array_unique(array_filter([
-            $this->partitionId,
-            $this->homePartitionToo ? $user->getPartitionId() : null,
-        ])));
-        if ($partitions === [] && ! $user->isSystemUser()) {
+        // no partition to look in: every record is refused, a system user's too. The callers name the
+        // partition the linking record is stored in, or will be: the selected one, else the user's home
+        // one. One has none: event-planning's planPartition(), for a plan that does not exist while no
+        // partition is selected (the answer is this 422, not the missing plan's 404).
+        if ($this->partitionId === null || $this->partitionId === '') {
             $fail('The selected :attribute is invalid.');
 
             return;
@@ -166,8 +156,8 @@ final class ReadableRecord implements ValidationRule
         // applied here), or the bare table
         $query = $model ? $model->newQueryWithoutScopes() : $connection->table($table);
         $query->where($table.'.'.$this->column, (string) $value);
-        if ($partitions !== [] && $schema->hasColumn($table, 'partition_id')) {
-            $query->whereIn($table.'.partition_id', $partitions);
+        if ($schema->hasColumn($table, 'partition_id')) {
+            $query->where($table.'.partition_id', $this->partitionId);
         }
         if ($schema->hasColumn($table, 'deleted')) {
             $query->where($table.'.deleted', false);

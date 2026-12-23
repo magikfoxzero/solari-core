@@ -557,10 +557,17 @@ class ArchiveService
         $totalPurged = 0;
         $totalFailed = 0;
 
+        // each batch after the last one, whose rows stay when its delete failed: selected again they made one failure an
+        // endless loop (D-GDPR round 3, 2026-12-22, REVIEW-ERASE)
+        $after = null;
+
         try {
             while (true) {
-                $query = DB::table($archiveTable);
+                $query = DB::table($archiveTable)->orderBy('archive_id');
 
+                if ($after !== null) {
+                    $query->where('archive_id', '>', $after);
+                }
                 if (! $ignoreRetention) {
                     $query->where('archived_at', '<', $cutoffDate);
                 }
@@ -570,6 +577,7 @@ class ArchiveService
                 if (empty($recordIds)) {
                     break;
                 }
+                $after = end($recordIds);
 
                 try {
                     $deleted = DB::table($archiveTable)
@@ -595,7 +603,7 @@ class ArchiveService
                 table: $tableName,
                 purged: $totalPurged,
                 failed: $totalFailed,
-                message: 'Purge completed successfully'
+                message: $totalFailed > 0 ? "Purge completed, but {$totalFailed} rows failed and stay for the next run" : 'Purge completed successfully'
             );
         } catch (\Exception $e) {
             Log::error('Archive purge operation failed', [
@@ -1763,7 +1771,7 @@ class ArchiveService
             return;
         }
 
-        Log::channel($this->logChannel())->info('Archive purge operation completed', [
+        Log::channel($this->logChannel())->log($failed > 0 ? 'warning' : 'info', 'Archive purge operation completed', [
             'operation' => 'archive_purge',
             'table' => $table,
             'purged' => $purged,

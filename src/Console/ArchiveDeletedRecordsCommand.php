@@ -163,8 +163,12 @@ class ArchiveDeletedRecordsCommand extends Command
         $this->info("Total archived: {$totalArchived}");
         $this->info("Total skipped: {$totalSkipped}");
 
-        if ($totalFailed > 0) {
+        // a table that threw outright counts no failed record, and is FAILED above all the same: until D-GDPR round 3
+        // (2026-12-22, REVIEW-ERASE) the command then said "completed successfully" and exited 0
+        $failed = array_keys(array_filter($results, fn ($result): bool => ! $result->isSuccessful()));
+        if ($failed !== []) {
             $this->error("Total failed: {$totalFailed}");
+            $this->error('Archiving failed for '.implode(', ', $failed).': the reasons are in the log.');
 
             return Command::FAILURE;
         }

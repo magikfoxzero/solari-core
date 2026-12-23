@@ -3,12 +3,14 @@
 namespace NewSolari\Core\Tests\Feature\Services;
 
 require_once __DIR__.'/../../Support/BuildsRows.php';
+require_once __DIR__.'/../../Support/RefreshDatabaseWithProbeTables.php';
 
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use NewSolari\Core\Services\ArchiveService;
 use NewSolari\Core\Services\GdprPurgeResult;
 use NewSolari\Core\Tests\Support\BuildsRows;
+use NewSolari\Core\Tests\Support\RefreshDatabaseWithProbeTables;
 use PHPUnit\Framework\Attributes\Test;
 use Tests\TestCase;
 
@@ -27,7 +29,7 @@ use Tests\TestCase;
 class GdprPurgeByUserTakesEveryRowNamingTheUserTest extends TestCase
 {
     use BuildsRows;
-    use RefreshDatabase;
+    use RefreshDatabaseWithProbeTables;
 
     private const T = 'g2-target';
 
@@ -146,7 +148,8 @@ class GdprPurgeByUserTakesEveryRowNamingTheUserTest extends TestCase
         $this->buildRow('notes', ['record_id' => 'g2-no1', 'created_by' => self::O, 'updated_by' => self::T]);
         $this->buildRow('notes', ['record_id' => 'g2-no2', 'created_by' => self::O, 'updated_by' => self::O]);
         $this->buildRow('notes_archive', ['original_record_id' => 'g2-no3', 'created_by' => self::O, 'deleted_by' => self::T]);
-        // a ticket the user, an agent, was assigned and resolved (support's own rows of the user stay elsewhere)
+        // a ticket the user, an agent, was assigned and resolved (the user's own tickets go: support's
+        // SupportRowsOfAnErasedUserTest)
         $this->buildRow('support_tickets', ['record_id' => 'g2-st0', 'created_by' => self::O, 'assigned_to' => self::T, 'resolved_by' => self::T]);
 
         $result = app(ArchiveService::class)->gdprPurgeByUser(self::T);
@@ -164,46 +167,108 @@ class GdprPurgeByUserTakesEveryRowNamingTheUserTest extends TestCase
     }
 
     /**
-     * A row naming the user in a table this purge does not reach (bottles: the module's own clean-up) makes the
-     * purge answer incomplete, naming the table and why; what it reaches goes all the same. Without such a row it
+     * Tables of another module's own purge, made up (the letters module's and the parcels module's): no entry of
+     * config/archive.php names them, so the tests of what a purge leaves to another one (leftElsewhere()) do not
+     * change with the modules' entries. Until 2026-12-22 they pinned the live entries' tables and reasons word for
+     * word, and failed whenever a module got its own purge.
+     */
+    protected function probeTables(): array
+    {
+        if (! in_array($this->name(), ['test_a_row_left_to_another_purge_makes_the_purge_incomplete', 'test_every_table_left_to_another_purge_is_named_with_its_rows'], true)) {
+            return [];
+        }
+        $columns = fn (string $key): \Closure => function (Blueprint $table) use ($key): void {
+            $table->string($key, 36)->primary();
+            $table->string('sent_by', 36)->nullable();
+            $table->string('sent_to', 36)->nullable();
+        };
+
+        return [
+            'g2_letters' => $columns('record_id'), 'g2_letters_archive' => $columns('original_record_id'),
+            'g2_stamps' => $columns('record_id'), 'g2_parcels' => $columns('record_id'),
+        ];
+    }
+
+    /** The configuration's tables left to another purge, for this test: the made-up ones only (probeTables()). */
+    private static function leftElsewhere(): void
+    {
+        config(['archive.gdpr.elsewhere' => [
+            ['reason' => 'the parcels module: no purge yet', 'tables' => ['g2_parcels' => ['sent_by']]],
+            ['reason' => 'the letters module purges its own', 'tables' => ['g2_stamps' => ['sent_by'], 'g2_letters' => ['sent_by', 'sent_to']]],
+        ]]);
+    }
+
+    /**
+     * A row naming the user in a table this purge does not reach (another module's own purge does) makes the purge
+     * answer incomplete, naming the table and why; what it reaches goes all the same. Without such a row it
      * answers success.
      */
     #[Test]
     public function test_a_row_left_to_another_purge_makes_the_purge_incomplete(): void
     {
-        $this->buildRow('bottles', ['record_id' => 'g2-b1', 'created_by' => self::T]);
+        self::leftElsewhere();
+        $this->buildRow('g2_parcels', ['record_id' => 'g2-pa1', 'sent_by' => self::T]);
         $this->buildRow('notes', ['record_id' => 'g2-no4', 'created_by' => self::T]);
         $this->buildRow('notes', ['record_id' => 'g2-no5', 'created_by' => self::O]);
 
         $this->assertSame([false, 1, 0, 0, 'GDPR purge by user incomplete: rows that name the user remain where this purge does not reach: '
-            .'bottles: 1 (the bottles module purges its own: bottles:cleanup-deleted-users, for a soft-deleted account)'],
+            .'g2_parcels: 1 (the parcels module: no purge yet)'],
             self::answer(app(ArchiveService::class)->gdprPurgeByUser(self::T)));
-        $this->assertSame([['g2-b1'], ['g2-no5']], array_map(self::ids(...), ['bottles', 'notes']));
+        $this->assertSame([['g2-pa1'], ['g2-no5']], array_map(self::ids(...), ['g2_parcels', 'notes']));
 
         $this->assertSame([true, 1, 0, 0, self::DONE], self::answer(app(ArchiveService::class)->gdprPurgeByUser(self::O)));
     }
 
     /**
-     * Every table left to another purge is named, in the configuration's order, with all of its rows that name the
-     * user, live and archived (a receipt and an archived one: 2; the other user's receipt not counted), and
-     * GdprPurgeResult::$remaining gives each table's rows.
+     * Every table left to another purge is named, in the configuration's order, with its reason and all of its rows
+     * that name the user, live and archived, by any of its columns (a letter from the user, one to the user, one
+     * both, an archived one: 4; the other user's not counted); a table with no such row (stamps) is not named; and
+     * GdprPurgeResult::$remaining gives each table's rows. None of them changes.
      */
     #[Test]
     public function test_every_table_left_to_another_purge_is_named_with_its_rows(): void
     {
-        $this->buildRow('bottles', ['record_id' => 'g2-b2', 'created_by' => self::T]);
-        $this->buildRow('receipts', ['record_id' => 'g2-rc1', 'created_by' => self::T]);
-        $this->buildRow('receipts_archive', ['original_record_id' => 'g2-rc2', 'created_by' => self::T]);
-        $this->buildRow('receipts', ['record_id' => 'g2-rc3', 'created_by' => self::O]);
-        $this->buildRow('support_tickets', ['record_id' => 'g2-st1', 'created_by' => self::T]);
+        self::leftElsewhere();
+        $this->buildRow('g2_letters', ['record_id' => 'g2-l1', 'sent_by' => self::T, 'sent_to' => self::O]);
+        $this->buildRow('g2_letters', ['record_id' => 'g2-l2', 'sent_by' => self::O, 'sent_to' => self::T]);
+        $this->buildRow('g2_letters', ['record_id' => 'g2-l3', 'sent_by' => self::T, 'sent_to' => self::T]);
+        $this->buildRow('g2_letters', ['record_id' => 'g2-l4', 'sent_by' => self::O, 'sent_to' => self::O]);
+        $this->buildRow('g2_letters_archive', ['original_record_id' => 'g2-l5', 'sent_by' => self::T]);
+        $this->buildRow('g2_letters_archive', ['original_record_id' => 'g2-l6', 'sent_by' => self::O]);
+        $this->buildRow('g2_stamps', ['record_id' => 'g2-sp1', 'sent_by' => self::O]);
+        $this->buildRow('g2_parcels', ['record_id' => 'g2-pa2', 'sent_by' => self::T]);
 
         $result = app(ArchiveService::class)->gdprPurgeByUser(self::T);
 
         $this->assertSame([false, 0, 0, 0, 'GDPR purge by user incomplete: rows that name the user remain where this purge does not reach: '
-            .'bottles: 1 (the bottles module purges its own: bottles:cleanup-deleted-users, for a soft-deleted account); '
-            .'receipts: 2 (the receipts module: its receipts and their stored images need its own purge, none yet); '
-            .'support_tickets: 1 (the support module: tickets, their responses, feedback, FAQ and policies; no purge yet)'], self::answer($result));
-        $this->assertSame(['bottles' => 1, 'receipts' => 2, 'support_tickets' => 1], $result->remaining);
+            .'g2_parcels: 1 (the parcels module: no purge yet); g2_letters: 4 (the letters module purges its own)'], self::answer($result));
+        $this->assertSame(['g2_parcels' => 1, 'g2_letters' => 4], $result->remaining);
+        $this->assertSame([['g2-l1', self::T, self::O], ['g2-l2', self::O, self::T], ['g2-l3', self::T, self::T], ['g2-l4', self::O, self::O]], self::values('g2_letters', ['sent_by', 'sent_to']));
+        $this->assertSame([['g2-l5', self::T], ['g2-l6', self::O]], self::values('g2_letters_archive', ['sent_by']));
+    }
+
+    /**
+     * The same of config/archive.php's own entries, whichever they are (a module that gets a purge takes its tables
+     * out of them): with one row naming the user in each table left to another purge, by the first of its columns,
+     * every one is left and named once, in the configuration's order. An entry that another rule also deletes or
+     * empties (user_rows, user_refs) would be missing here.
+     */
+    #[Test]
+    public function test_every_table_the_configuration_leaves_to_another_purge_is_named(): void
+    {
+        $this->buildRow('identity_users', ['record_id' => self::T]);
+        $left = [];
+        foreach ((array) config('archive.gdpr.elsewhere') as $group) {
+            foreach ((array) $group['tables'] as $table => $columns) {
+                $this->buildRow($table, [$columns[0] => self::T]);
+                $left[$table] = 1;
+            }
+        }
+
+        $result = app(ArchiveService::class)->gdprPurgeByUser(self::T);
+
+        $this->assertSame($left, $result->remaining);
+        $this->assertSame($left === [], $result->success);
     }
 
     /** What a user's purge writes for a reference it empties: NULL, or the erased-user id in a NOT NULL column. */

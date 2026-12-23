@@ -10,6 +10,7 @@ require_once __DIR__.'/Support/RequestPlans.php';
 use Eris\Generators;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Router;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use NewSolari\Core\Tests\Property\Support\PropertyTestCase;
@@ -67,11 +68,12 @@ class AccountFlagsPropertyTest extends PropertyTestCase
         $this->setUpWorld();
         $this->assertTrue(Schema::hasColumn('identity_users', 'is_service_account'), 'identity_users.is_service_account (T-IAM, 2026-11-30)');
         $this->plans = new RequestPlans($this->world);
-        // registration open (instance and partition A), so POST api/auth/register reaches the write
+        // registration open (instance and partition A), so POST api/auth/register reaches the write;
+        // the value as the model stores it (CBOM-F8: a value that does not decrypt is refused)
         foreach ([['system', null, 'system.registration.enabled'], ['partition', TenantWorld::A, 'partition.registration.enabled']] as [$scope, $partition, $key]) {
             DB::table('registry_settings')->insert(array_merge($this->world->rowFor('registry_settings', TenantWorld::A), [
                 'record_id' => TenantWorld::uuid('flags|'.$key), 'scope' => $scope, 'partition_id' => $partition,
-                'scope_id' => $partition, 'key' => $key, 'value' => 'true',
+                'scope_id' => $partition, 'key' => $key, 'value' => Crypt::encryptString('true'),
             ]));
         }
         $this->baseline = $this->world->snapshot();

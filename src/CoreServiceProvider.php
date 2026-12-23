@@ -191,11 +191,16 @@ class CoreServiceProvider extends ServiceProvider
             $this->commands([
                 \NewSolari\Core\Module\Console\ModuleClearCacheCommand::class,
                 \NewSolari\Core\Module\Console\ModuleListCommand::class,
-                \NewSolari\Core\Console\CleanupIdempotencyKeysCommand::class,
-                \NewSolari\Core\Console\ArchiveDeletedRecordsCommand::class,
-                \NewSolari\Core\Console\PurgeArchivedRecordsCommand::class,
             ]);
         }
+
+        // Outside runningInConsole(): identity's SystemController runs these through Artisan::call() in a web request,
+        // where a command registered only in a console does not exist (CORE-108)
+        $this->commands([
+            \NewSolari\Core\Console\CleanupIdempotencyKeysCommand::class,
+            \NewSolari\Core\Console\ArchiveDeletedRecordsCommand::class,
+            \NewSolari\Core\Console\PurgeArchivedRecordsCommand::class,
+        ]);
     }
 
     /**

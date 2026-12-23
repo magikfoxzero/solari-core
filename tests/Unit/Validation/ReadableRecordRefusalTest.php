@@ -134,6 +134,73 @@ class ReadableRecordRefusalTest extends TestCase
         $this->assertNotSame([], self::recordLookups(), 'the lookup this test watches for');
     }
 
+    /**
+     * A system user reads every record, but links one of the given partition only: not one of their
+     * home partition (self::P) while they work in another, public or their own (D-HOME, 2026-12-22).
+     */
+    #[Test]
+    public function test_a_system_user_links_no_record_of_their_home_partition_from_another(): void
+    {
+        $root = $this->user('rr_ref_root');
+        $root->setSystemUser(true);
+        IdentityPartition::create(['record_id' => 'part-rr-refusal-elsewhere', 'name' => 'Elsewhere']);
+        foreach (['rr-ref-own' => [self::P, false], 'rr-ref-public' => [self::P, true], 'rr-ref-there' => ['part-rr-refusal-elsewhere', false]] as $id => [$partition, $public]) {
+            DB::table('notes')->insert([
+                'record_id' => $id, 'partition_id' => $partition, 'title' => $id, 'content' => 'x', 'created_by' => $root->record_id,
+                'is_public' => $public, 'deleted' => false, 'created_at' => now(), 'updated_at' => now(),
+            ]);
+        }
+        $elsewhere = fn (string $id): array => self::errors($id, ReadableRecord::table('notes', $root, 'part-rr-refusal-elsewhere', ['note', 'notes']));
+
+        foreach (['rr-ref-own', 'rr-ref-public', 'rr-ref-missing'] as $id) {
+            $this->assertSame(['The selected id is invalid.'], $elsewhere($id), $id);
+        }
+        $this->assertSame([], $elsewhere('rr-ref-there'), 'a record of the partition they work in');
+        $this->assertSame([], self::errors('rr-ref-own', ReadableRecord::table('notes', $root, self::P, ['note', 'notes'])), 'and of their home one, there');
+    }
+
+    /** Without a partition nothing is looked up for a system user either: no link is unchecked (D-HOME, 2026-12-22). */
+    #[Test]
+    public function test_a_system_user_with_no_partition_to_look_in_is_refused_too(): void
+    {
+        $root = $this->user('rr_ref_unplaced');
+        $root->setSystemUser(true);
+        DB::enableQueryLog();
+        foreach ([null, ''] as $none) {
+            DB::flushQueryLog();
+            $this->assertSame(['The selected id is invalid.'], self::errors('rr-ref-private-note', ReadableRecord::table('notes', $root, $none, ['note', 'notes'])));
+            $this->assertSame([], self::recordLookups(), 'nothing is looked up');
+        }
+        $this->assertSame([], self::errors('rr-ref-private-note', ReadableRecord::table('notes', $root, self::P, ['note', 'notes'])), 'the control');
+    }
+
+    /**
+     * A partition whose id is '0' is a partition: until 2026-12-22 array_filter() dropped it as none, so a system
+     * user working in it linked a record of any partition (REVIEW-HOME L3), and its own members none.
+     */
+    #[Test]
+    public function test_a_partition_named_0_is_a_partition(): void
+    {
+        // past the model, whose creating hook gives a new record without an id (empty('0')) one
+        DB::table('identity_partitions')->insert(['record_id' => '0', 'name' => 'Zero', 'is_active' => true, 'deleted' => false]);
+        $root = $this->user('rr_ref_root0');
+        $root->setSystemUser(true);
+        $member = IdentityUser::create([
+            'record_id' => (string) Str::uuid(), 'partition_id' => '0', 'username' => 'rr_ref_member0',
+            'email' => 'rr_ref_member0@example.test', 'password_hash' => 'password', 'is_active' => true,
+        ])->fresh();
+        DB::table('notes')->insert([
+            'record_id' => 'rr-ref-note-in-0', 'partition_id' => '0', 'title' => 'In 0', 'content' => 'x', 'created_by' => $member->record_id,
+            'is_public' => false, 'deleted' => false, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        foreach (['a system user' => $root, 'a member' => $member] as $who => $user) {
+            $rule = fn (): ReadableRecord => ReadableRecord::table('notes', $user, '0', ['note', 'notes']);
+            $this->assertSame(['The selected id is invalid.'], self::errors('rr-ref-private-note', $rule()), "{$who}: another partition's note");
+            $this->assertSame([], self::errors('rr-ref-note-in-0', $rule()), "{$who}: a note of partition 0");
+        }
+    }
+
     #[Test]
     public function test_a_table_this_service_does_not_have_is_named(): void
     {

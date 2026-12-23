@@ -48,9 +48,8 @@ use PHPUnit\Framework\Attributes\Test;
  * canReadRow granted a deleted record (a_deleted_record_is_no_ones).
  *
  * Then ReadableRecord (a foreign key in a request) accepts exactly the ids of records that are in
- * the request's partition (or the caller's home partition with alsoInHomePartition()), not
- * deleted, and readable per RecordAccess (ownedBy() columns, where() conditions); and
- * UnlessUnchanged skips its rules exactly when the sent id is the stored one.
+ * the request's partition (a system user's home partition is no exception), not deleted, and
+ * readable per RecordAccess (ownedBy() columns, where() conditions); and UnlessUnchanged skips its rules exactly when the sent id is the stored one.
  *
  * Users: system user (home P1 and P2), partition admin, owner, another member, an inactive
  * member, a P1 member who administers P2, a P2 member and a P2 admin. Records: P1 / P2 / no
@@ -613,7 +612,7 @@ class RecordAccessPropertyTest extends PropertyTestCase
         $this->property(300)
             ->forAll(self::storedRecords(), self::shares(), self::readableScenario())
             ->then(function (array $records, array $shares, array $scenario): void {
-                [$table, $userKey, $requestPartition, $mode, $homeToo, $owners, $extra, $value] = $scenario;
+                [$table, $userKey, $requestPartition, $mode, $owners, $extra, $value] = $scenario;
                 [$modelClass, $aliases] = self::READABLE_TABLES[$table];
                 $shares = self::forAsker($shares, $userKey);
                 $records = array_map(static fn (array $r): array => array_map(static fn ($v) => $v === 'asker' ? $userKey : $v, $r), $records);
@@ -629,9 +628,6 @@ class RecordAccessPropertyTest extends PropertyTestCase
                     : new ReadableRecord($modelClass, $user, $requestPartition);
                 if ($owners !== ['created_by']) {
                     $rule->ownedBy(...$owners);
-                }
-                if ($homeToo) {
-                    $rule->alsoInHomePartition();
                 }
                 $notPublic = fn ($record) => ! (bool) ($record->is_public ?? false);
                 if ($extra) {
@@ -649,20 +645,19 @@ class RecordAccessPropertyTest extends PropertyTestCase
                 }
 
                 // the model: the stored rows, filtered here (not by ReadableRecord's query)
-                $expect = function (mixed $value) use ($table, $modelClass, $aliases, $user, $requestPartition, $mode, $homeToo, $owners, $extra, $notPublic, $senderOnly): bool {
+                $expect = function (mixed $value) use ($table, $modelClass, $aliases, $user, $requestPartition, $mode, $owners, $extra, $notPublic, $senderOnly): bool {
                     if ($value === null || $value === '') {
                         return true; // left to nullable / required
                     }
                     if (! is_string($value) && ! is_int($value)) {
                         return false;
                     }
-                    $partitions = array_values(array_unique(array_filter([$requestPartition, $homeToo ? $user->partition_id : null])));
-                    if ($partitions === [] && ! $user->is_system_user) {
+                    if ($requestPartition === null) {
                         return false;
                     }
                     foreach (DB::table($table)->get() as $row) {
                         if ($row->record_id !== (string) $value || (int) $row->deleted !== 0
-                            || ($partitions !== [] && ! in_array($row->partition_id, $partitions, true))) {
+                            || $row->partition_id !== $requestPartition) {
                             continue;
                         }
                         $record = (new $modelClass)->newFromBuilder((array) $row);
@@ -694,7 +689,7 @@ class RecordAccessPropertyTest extends PropertyTestCase
                 DB::table('record_shares')->delete();
                 DB::table($table)->delete();
 
-                $case = "{$mode} rule on {$table} (owners ".implode(',', $owners).($homeToo ? ', also home partition' : '')
+                $case = "{$mode} rule on {$table} (owners ".implode(',', $owners)
                     .($extra ? ', where not public' : '').") for {$userKey} in request partition ".self::show($requestPartition)
                     .'; records '.self::show($records).'; shares '.self::show($shares);
                 foreach ($outcomes as [$sent, $expected, $passes, $direct]) {
@@ -721,8 +716,7 @@ class RecordAccessPropertyTest extends PropertyTestCase
 
     /**
      * [table, asker, request partition, mode model|table|plugin (readableWhen checkDataAccess)|
-     * when (readableWhen sender only), alsoInHomePartition, owner columns (files), extra where(),
-     * the sent value: ['id', n] (a stored record's id, as sent) or a literal]
+     * when (readableWhen sender only), owner columns (files), extra where(), the sent value: ['id', n] (a stored record's id, as sent) or a literal]
      */
     private static function readableScenario(): Generator
     {
@@ -731,9 +725,9 @@ class RecordAccessPropertyTest extends PropertyTestCase
         return self::encoded([
             ['notes', 'blocknotes', 'files', 'files'],
             ['member', 'member', 'member', 'inactive', ...array_keys(self::USERS)],
-            [self::P1, self::P1, self::P1, self::P1, self::P2, self::P2, null],
+            // '' and '0' too: '0' is a partition id like another ('0' was taken for none, so for a system user any)
+            [self::P1, self::P1, self::P1, self::P1, self::P2, self::P2, null, '', '0'],
             ['model', 'table', 'plugin', 'when'],
-            [false, false, false, true],
             [['created_by'], ['uploaded_by', 'created_by'], ['uploaded_by'], ['uploaded_by']],
             [false, false, false, false, true],
             [...$ids, ...$ids, ...$ids, ...$ids,
