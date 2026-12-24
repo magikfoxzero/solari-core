@@ -3,6 +3,7 @@
 namespace NewSolari\Core\Tests\Unit\Security;
 
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use NewSolari\Core\Security\SecurityMiddleware;
 use Tests\TestCase;
 
@@ -12,8 +13,8 @@ use Tests\TestCase;
  *
  *  - a deny list of addresses refuses exactly those, an allow list admits exactly those (the
  *    neighbouring address is another client);
- *  - ipv6CidrMatch() (protected, for subclasses) matches nothing it cannot read as an address,
- *    on either side, even with a /0 mask, which matches every address it can read.
+ *  - an entry that is no address or range is reported and matches nobody; the others keep working
+ *    (what a range holds: AddressListTest).
  */
 class IpListExactAddressesTest extends TestCase
 {
@@ -30,21 +31,35 @@ class IpListExactAddressesTest extends TestCase
         ], 'allow list');
     }
 
-    public function test_ipv6_cidr_match_matches_nothing_it_cannot_read(): void
+    public function test_a_malformed_entry_is_reported_and_neither_opens_nor_shuts_the_rest(): void
     {
-        $middleware = new class extends SecurityMiddleware
-        {
-            public function ipv6Matches(string $ip, string $subnet, int $mask): bool
-            {
-                return $this->ipv6CidrMatch($ip, $subnet, $mask);
-            }
-        };
+        config(['security.ip_blacklist' => ['203.0.113.0/33', ' 203.0.113.7'], 'security.ip_whitelist' => []]);
+        Log::spy();
+        $this->assertSame([403, 200], [$this->statusFor('203.0.113.7'), $this->statusFor('203.0.113.8')]);
+        Log::shouldHaveReceived('error')->with(
+            'Security address list has entries that are no address or CIDR range; they match nobody',
+            ['setting' => 'security.ip_blacklist', 'entries' => ['203.0.113.0/33']],
+        )->twice();
 
-        $this->assertTrue($middleware->ipv6Matches('2001:db8::1', '::', 0), '/0: every address it can read');
-        $this->assertTrue($middleware->ipv6Matches('2001:db8::1', '2001:db8::', 32));
-        foreach ([['not-an-address', '::'], ['2001:db8::1', 'not-a-subnet'], ['', ''], ['2001:db8::1', '']] as [$ip, $subnet]) {
-            $this->assertFalse($middleware->ipv6Matches($ip, $subnet, 0), "'$ip' in '$subnet/0'");
-        }
+        config(['security.ip_blacklist' => [], 'security.ip_whitelist' => ['typo']]);
+        $this->assertSame(403, $this->statusFor('203.0.113.8'), 'an allow list with only a typo is not "no allow list"');
+        Log::shouldHaveReceived('error')->with(\Mockery::any(), ['setting' => 'security.ip_whitelist', 'entries' => ['typo']])->once();
+    }
+
+    public function test_good_lists_report_nothing(): void
+    {
+        config(['security.ip_blacklist' => ['203.0.113.0/24'], 'security.ip_whitelist' => ['198.51.100.0/24']]);
+        Log::spy();
+        $this->assertSame([200, 403, 403], [$this->statusFor('198.51.100.7'), $this->statusFor('203.0.113.7'), $this->statusFor('192.0.2.1')]);
+        Log::shouldNotHaveReceived('error');
+    }
+
+    public function test_a_client_address_that_cannot_be_read_is_refused_when_a_list_is_set(): void
+    {
+        config(['security.ip_blacklist' => ['203.0.113.7'], 'security.ip_whitelist' => []]);
+        $this->assertSame(403, $this->statusFor('unknown'));
+        config(['security.ip_blacklist' => []]);
+        $this->assertSame(200, $this->statusFor('unknown'));
     }
 
     private function statusFor(string $clientIp): int

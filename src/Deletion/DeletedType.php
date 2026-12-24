@@ -3,6 +3,7 @@
 namespace NewSolari\Core\Deletion;
 
 use NewSolari\Core\Entity\BaseEntity;
+use NewSolari\Core\Plugin\MetaAppBase;
 use NewSolari\Core\Plugin\MiniAppBase;
 use NewSolari\Core\Support\GraphemeText;
 
@@ -16,7 +17,7 @@ final class DeletedType
     /**
      * @param  string  $key  the plugin's getEntityType() ('notes', 'reference_materials'): the {type} of the restore route
      * @param  string  $label  what one record of the type is called ('Note')
-     * @param  MiniAppBase<*>  $plugin
+     * @param  MiniAppBase<*>|MetaAppBase  $plugin
      * @param  class-string<BaseEntity>  $model  the plugin's data model
      * @param  string  $table  the model's table
      * @param  list<string>  $title  the columns a title is read from, the first non-empty one; "a+b" joins a and b
@@ -26,7 +27,7 @@ final class DeletedType
     public function __construct(
         public readonly string $key,
         public readonly string $label,
-        public readonly MiniAppBase $plugin,
+        public readonly MiniAppBase|MetaAppBase $plugin,
         public readonly string $model,
         public readonly string $table,
         public readonly array $title,

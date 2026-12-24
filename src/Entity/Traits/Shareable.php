@@ -70,30 +70,21 @@ trait Shareable
             // The live shares (the relation's notDeleted scope): a share revoked before keeps its
             // revoker and is not taken. Those soft-deleted here are recorded as taken by this
             // record's deletion (DeletionLedger, 2026-12-06): its restore brings them back.
+            // A failure here fails the deletion: after a deadlock MySQL has rolled the whole transaction
+            // back, and a deletion that went on would store the rest outside it (until 2026-12-24 it was
+            // caught and logged: DeletedCaseLosesADeadlockMySqlTest).
             $taken = [];
-            try {
-                $shareIds = [];
-                foreach ($model->shares()->pluck('record_id') as $shareId) {
-                    if (is_string($shareId)) {
-                        $shareIds[] = $shareId;
-                    }
+            foreach ($model->shares()->pluck('record_id') as $shareId) {
+                if (is_string($shareId)) {
+                    $taken[] = $shareId;
                 }
-                if ($shareIds !== []) {
-                    RecordShare::withoutGlobalScopes()->whereIn('record_id', $shareIds)->update([
-                        'deleted' => true,
-                        'deleted_by' => $userId,
-                    ]);
-                    $taken = $shareIds;
-                }
-            } catch (\Exception $e) {
-                \Log::warning('Failed to soft delete shares during model deletion', [
-                    'model_type' => get_class($model),
-                    'model_id' => $model->getKey(),
-                    'error' => $e->getMessage(),
+            }
+            if ($taken !== []) {
+                RecordShare::withoutGlobalScopes()->whereIn('record_id', $taken)->update([
+                    'deleted' => true,
+                    'deleted_by' => $userId,
                 ]);
             }
-            // outside the catch: a deletion that cannot record what it took fails (a restore would
-            // not bring it back)
             DeletionLedger::taken($model, DeletionLedger::SHARES, $taken, RecordShare::class);
         });
     }

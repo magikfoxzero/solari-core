@@ -25,18 +25,14 @@ class SecurityMiddleware
      * IP Whitelist (if set, only these IPs are allowed)
      * Empty array = whitelist disabled
      * Loaded from config/security.php or SECURITY_IP_WHITELIST env var
-     *
-     * @var array<string>
      */
-    protected array $ipWhitelist;
+    private readonly AddressList $ipWhitelist;
 
     /**
      * IP Blacklist (these IPs are always denied)
      * Loaded from config/security.php or SECURITY_IP_BLACKLIST env var
-     *
-     * @var array<string>
      */
-    protected array $ipBlacklist;
+    private readonly AddressList $ipBlacklist;
 
     /**
      * Fields that should allow some HTML (with sanitization)
@@ -122,8 +118,8 @@ class SecurityMiddleware
     {
         // Load from config with fallbacks to default values (lists of strings; anything else is a
         // misconfiguration: InvalidArgumentException, a logged 500)
-        $this->ipWhitelist = self::stringList('security.ip_whitelist', Config::array('security.ip_whitelist', []));
-        $this->ipBlacklist = self::stringList('security.ip_blacklist', Config::array('security.ip_blacklist', []));
+        $this->ipWhitelist = self::addressList('security.ip_whitelist');
+        $this->ipBlacklist = self::addressList('security.ip_blacklist');
         $this->richTextFields = self::stringList('security.rich_text_fields', Config::array('security.rich_text_fields', ['notes', 'description', 'content', 'body']));
         $this->allowedTags = self::stringList('security.allowed_tags', Config::array('security.allowed_tags', ['p', 'br', 'strong', 'em', 'u', 'ul', 'ol', 'li', 'a']));
         // Every app's config/security.php casts env('SECURITY_MAX_REQUEST_SIZE') (filter_var:
@@ -169,6 +165,23 @@ class SecurityMiddleware
         }
 
         return $strings;
+    }
+
+    /**
+     * An address list of the config. An entry that is no address or range is logged as an error on
+     * every request until it is corrected; it matches nobody, and the other entries keep working.
+     */
+    private static function addressList(string $key): AddressList
+    {
+        $list = AddressList::of(self::stringList($key, Config::array($key, [])));
+        if ($list->malformed !== []) {
+            Log::error('Security address list has entries that are no address or CIDR range; they match nobody', [
+                'setting' => $key,
+                'entries' => $list->malformed,
+            ]);
+        }
+
+        return $list;
     }
 
     /**
@@ -341,143 +354,23 @@ class SecurityMiddleware
      * 2. If whitelist enabled and not in whitelist -> DENY
      * 3. Otherwise -> ALLOW
      *
-     * A request with no client address (no REMOTE_ADDR) cannot be checked against either list,
-     * so it is refused whenever one is configured: a deny list cannot rule it out and an allow
-     * list cannot admit it. Only with no lists at all (nothing to check) is it allowed. The null
-     * used to reach isIpInList(string), a TypeError, so such a request answered 500.
+     * A request whose client address is missing or cannot be read (no REMOTE_ADDR) cannot be
+     * checked against either list, so it is refused whenever one is configured: a deny list cannot
+     * rule it out and an allow list cannot admit it. Only with no lists at all (nothing to check)
+     * is it allowed.
      */
-    protected function checkIpAccess(Request $request): bool
+    private function checkIpAccess(Request $request): bool
     {
-        $clientIp = $request->ip();
-
-        if ($clientIp === null) {
-            return $this->ipBlacklist === [] && $this->ipWhitelist === [];
-        }
-
-        // Rule 1: Blacklist takes precedence (explicit deny)
-        if ($this->isIpInList($clientIp, $this->ipBlacklist)) {
-            return false;
-        }
-
-        // Rule 2: If whitelist is enabled, IP must be in whitelist
-        if (! empty($this->ipWhitelist)) {
-            return $this->isIpInList($clientIp, $this->ipWhitelist);
-        }
-
-        // Rule 3: Default allow (no whitelist configured)
-        return true;
-    }
-
-    /**
-     * Check if IP is in given list (supports CIDR notation)
-     *
-     * @param  array<string>  $list
-     */
-    protected function isIpInList(string $ip, array $list): bool
-    {
-        foreach ($list as $range) {
-            if ($this->ipMatchesRange($ip, $range)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Check if IP matches a range (supports CIDR notation for IPv4 and IPv6)
-     */
-    protected function ipMatchesRange(string $ip, string $range): bool
-    {
-        // Exact match
-        if ($ip === $range) {
+        $allowListed = $this->ipWhitelist->configured();
+        if (! $allowListed && ! $this->ipBlacklist->configured()) {
             return true;
         }
 
-        // CIDR notation (e.g., 192.168.1.0/24 or 2001:db8::/32)
-        if (strpos($range, '/') !== false) {
-            [$subnet, $maskText] = explode('/', $range, 2);
+        $client = AddressList::pack($request->ip() ?? '');
 
-            // Determine IP version
-            $isIpv6 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
-            $isSubnetIpv6 = filter_var($subnet, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
-
-            // IP and subnet must be same version
-            if ($isIpv6 !== $isSubnetIpv6) {
-                return false;
-            }
-
-            // The mask is a whole number of bits within the family's width (0-32, 0-128). Any other
-            // entry ('10.0.0.0/', '/abc', '/-8', '/33', '/8/16', '2001:db8::/129') is no range and
-            // matches nothing, as one whose subnet is no address does. The mask was read with
-            // (int): '' and 'abc' became /0 and a negative mask shifted past every bit, so one typo
-            // in an allow list admitted every client of its family (a deny list refused them all);
-            // an IPv4 mask over 32 threw ArithmeticError, so every request answered 500, and an
-            // IPv6 one over 128 read past the end of the address (2026-11-30,
-            // SecurityMiddlewareMalformedRangeTest).
-            if (! ctype_digit($maskText)) {
-                return false;
-            }
-            $mask = (int) $maskText;
-            if ($mask > ($isIpv6 ? 128 : 32)) {
-                return false;
-            }
-
-            if ($isIpv6) {
-                // IPv6 CIDR matching using inet_pton()
-                return $this->ipv6CidrMatch($ip, $subnet, $mask);
-            } else {
-                // IPv4 CIDR matching
-                $ipLong = ip2long($ip);
-                $subnetLong = ip2long($subnet);
-
-                // Handle invalid IP/subnet
-                if ($ipLong === false || $subnetLong === false) {
-                    return false;
-                }
-
-                $maskLong = -1 << (32 - $mask);
-
-                return ($ipLong & $maskLong) === ($subnetLong & $maskLong);
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Check if IPv6 address matches CIDR range
-     */
-    protected function ipv6CidrMatch(string $ip, string $subnet, int $mask): bool
-    {
-        $ipBin = inet_pton($ip);
-        $subnetBin = inet_pton($subnet);
-
-        // Handle invalid addresses
-        if ($ipBin === false || $subnetBin === false) {
-            return false;
-        }
-
-        // Calculate how many full bytes and remaining bits to compare
-        $fullBytes = intdiv($mask, 8);
-        $remainingBits = $mask % 8;
-
-        // Compare full bytes
-        for ($i = 0; $i < $fullBytes; $i++) {
-            if ($ipBin[$i] !== $subnetBin[$i]) {
-                return false;
-            }
-        }
-
-        // Compare remaining bits if any
-        if ($remainingBits > 0 && $fullBytes < 16) {
-            $bitMask = 0xFF << (8 - $remainingBits);
-            if ((ord($ipBin[$fullBytes]) & $bitMask) !== (ord($subnetBin[$fullBytes]) & $bitMask)) {
-                return false;
-            }
-        }
-
-        return true;
+        return $client !== null
+            && ! $this->ipBlacklist->contains($client)
+            && (! $allowListed || $this->ipWhitelist->contains($client));
     }
 
     /**
@@ -727,46 +620,5 @@ class SecurityMiddleware
         }
 
         return false;
-    }
-
-
-    /**
-     * Add IP to whitelist (for runtime configuration)
-     */
-    public function addToWhitelist(string $ip): void
-    {
-        if (! in_array($ip, $this->ipWhitelist)) {
-            $this->ipWhitelist[] = $ip;
-            Log::info('IP added to whitelist', ['ip' => $ip]);
-        }
-    }
-
-    /**
-     * Add IP to blacklist (for runtime configuration)
-     */
-    public function addToBlacklist(string $ip): void
-    {
-        if (! in_array($ip, $this->ipBlacklist)) {
-            $this->ipBlacklist[] = $ip;
-            Log::info('IP added to blacklist', ['ip' => $ip]);
-        }
-    }
-
-    /**
-     * Remove IP from whitelist
-     */
-    public function removeFromWhitelist(string $ip): void
-    {
-        $this->ipWhitelist = array_filter($this->ipWhitelist, fn ($item) => $item !== $ip);
-        Log::info('IP removed from whitelist', ['ip' => $ip]);
-    }
-
-    /**
-     * Remove IP from blacklist
-     */
-    public function removeFromBlacklist(string $ip): void
-    {
-        $this->ipBlacklist = array_filter($this->ipBlacklist, fn ($item) => $item !== $ip);
-        Log::info('IP removed from blacklist', ['ip' => $ip]);
     }
 }

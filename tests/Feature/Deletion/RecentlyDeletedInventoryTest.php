@@ -6,6 +6,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Router;
 use Illuminate\Support\Facades\Schema;
 use NewSolari\Core\Deletion\RecentlyDeleted;
+use NewSolari\Core\Plugin\MetaAppBase;
 use NewSolari\Core\Plugin\MiniAppBase;
 use NewSolari\Core\Services\ArchiveService;
 use PHPUnit\Framework\Attributes\Test;
@@ -31,7 +32,7 @@ class RecentlyDeletedInventoryTest extends TestCase
     private const NEVER_ARCHIVED = ['news', 'receipts', 'support_tickets'];
 
     /**
-     * Every concrete MiniAppBase plugin of the NewSolari packages (a *Plugin class).
+     * Every concrete MiniAppBase and MetaAppBase plugin of the NewSolari packages (a *Plugin class).
      *
      * @return list<string>
      */
@@ -54,7 +55,7 @@ class RecentlyDeletedInventoryTest extends TestCase
                         continue;
                     }
                     $class = $prefix.str_replace('/', '\\', substr($file->getPathname(), strlen($dir) + 1, -4));
-                    if (class_exists($class) && is_subclass_of($class, MiniAppBase::class) && ! (new \ReflectionClass($class))->isAbstract()) {
+                    if (class_exists($class) && (is_subclass_of($class, MiniAppBase::class) || is_subclass_of($class, MetaAppBase::class)) && ! (new \ReflectionClass($class))->isAbstract()) {
                         $found[$class] = true;
                     }
                 }
@@ -74,7 +75,7 @@ class RecentlyDeletedInventoryTest extends TestCase
         $accounted = [...array_column(RecentlyDeleted::TYPES, 0), ...array_keys(RecentlyDeleted::LEFT_OUT)];
         $this->assertSame(count($accounted), count(array_unique($accounted)), 'a plugin is listed or left out, once');
         sort($accounted);
-        $this->assertSame($plugins, $accounted, 'every MiniAppBase plugin is in RecentlyDeleted::TYPES or LEFT_OUT, and nothing else is');
+        $this->assertSame($plugins, $accounted, 'every MiniAppBase or MetaAppBase plugin is in RecentlyDeleted::TYPES or LEFT_OUT, and nothing else is');
         foreach (RecentlyDeleted::LEFT_OUT as $class => $reason) {
             $this->assertGreaterThan(60, strlen($reason), "{$class} is left out with its reason");
         }
@@ -94,7 +95,7 @@ class RecentlyDeletedInventoryTest extends TestCase
     public function test_each_listed_type_is_its_plugins_records_with_the_columns_the_view_reads(): void
     {
         foreach (RecentlyDeleted::types() as $key => $type) {
-            $this->assertSame($key, $type->plugin->getEntityType(), "{$key}: the restore route's {type} is the plugin's entity type");
+            $this->assertSame($key, $type->plugin instanceof MiniAppBase ? $type->plugin->getEntityType() : $type->table, "{$key}: the restore route's {type} is the plugin's entity type");
             foreach (['record_id', 'partition_id', 'deleted', 'created_by', 'deleted_by', 'updated_at'] as $column) {
                 $this->assertTrue(Schema::hasColumn($type->table, $column), "{$type->table}.{$column}");
             }

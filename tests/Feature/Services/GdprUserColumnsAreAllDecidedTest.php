@@ -60,6 +60,7 @@ class GdprUserColumnsAreAllDecidedTest extends TestCase
         'event_plans.expected_guests' => 'a count',
         'event_plans.organizer_entity_id' => 'an entity record, not an account',
         'events.organizer' => 'free text (EventsPlugin: nullable|string|max:255, searched with LIKE)',
+        'iap_failed_payments.event_id' => "a provider event's id",
         'identity_users.email' => "the account's own row: it goes with the account",
         'identity_users.email_verified_at' => "a time, in the account's own row",
         'identity_users.is_system_user' => "a flag of the account's own row",

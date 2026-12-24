@@ -60,8 +60,8 @@ trait RouteSweep
      */
     private const OPAQUE_REFERENCE_COLUMNS = [
         // provenance tag a meta-app sets ('nullable|string|max:36', MiniAppBase::validateData); its
-        // readers (MetaAppBase::deleteSourceLinkedRecords, HasSourcePlugin::scopeFromRecord) query
-        // through PartitionScope, so a tag naming B's record links nothing of B's
+        // readers (MadeFromRecords::settle, HasSourcePlugin::scopeFromRecord) query
+        // the record's own partition only, so a tag naming B's record links nothing of B's
         'source_record_id',
     ];
 

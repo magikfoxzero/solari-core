@@ -71,7 +71,9 @@ class SecurityMiddlewareIpRangesTest extends TestCase
     {
         $this->assertFalse($this->admitted('192.168.1.5', ['::/0']));
         $this->assertFalse($this->admitted('2001:db8::1', ['0.0.0.0/0']));
-        $this->assertFalse($this->admitted('::ffff:192.168.1.5', ['192.168.1.0/24']));
+        // an IPv4-mapped address is the IPv4 one (this said false until 2026-12-24: a blocked client passed as ::ffff:...)
+        $this->assertTrue($this->admitted('::ffff:192.168.1.5', ['192.168.1.0/24']));
+        $this->assertFalse($this->admitted('::ffff:192.168.1.5', ['::/0']));
     }
 
     public function test_a_range_whose_subnet_is_no_address_matches_nothing(): void

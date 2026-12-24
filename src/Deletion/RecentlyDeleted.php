@@ -13,6 +13,7 @@ use NewSolari\Core\Entity\DeletionLedger;
 use NewSolari\Core\Entity\TableColumns;
 use NewSolari\Core\Http\PartitionContext;
 use NewSolari\Core\Module\ModuleRegistry;
+use NewSolari\Core\Plugin\MetaAppBase;
 use NewSolari\Core\Plugin\MiniAppBase;
 use NewSolari\Core\Services\ArchiveService;
 use NewSolari\Core\Support\IdentityModels;
@@ -49,14 +50,16 @@ use NewSolari\Core\Support\IdentityModels;
  * in their table - until the archive moves them out (archive:records, after the table's retention:
  * keptUntil() reads the archive's own setting, ArchiveService::keptDays()) - and that were deleted
  * on their own: a row another record's deletion took (a cascaded child: core's deletion ledger names
- * its taker) comes back with that record, never alone (a task's subtask with its task).
+ * its taker) comes back with that record, never alone (a task's subtask with its task). Except a
+ * record deleted along with the investigation it was made from (TAKES_WHOLE_RECORDS): it is no part
+ * of it, and may be someone else's; it comes back with the investigation, or before it on its own.
  *
  * A restore is the record's own restore() (SoftDeletes, DeletionLedger: exactly what the delete
  * took comes back with it, CORE-RESTORE), so a module's restore rules hold: a folder whose name was
  * taken since is refused with 409 (Folder::refuseTakenNameOnRestore()).
  *
  * The modules are listed here, each in (TYPES) or out (LEFT_OUT) with the reason; a test checks
- * that every MiniAppBase plugin is one or the other (RecentlyDeletedInventoryTest).
+ * that every MiniAppBase and MetaAppBase plugin is one or the other (RecentlyDeletedInventoryTest).
  */
 final class RecentlyDeleted
 {
@@ -67,7 +70,16 @@ final class RecentlyDeleted
     public const NOT_FOUND = 'Record not found';
 
     /**
-     * The modules whose deleted records the view lists. type (the plugin's getEntityType()) =>
+     * The tables of records whose deletion can take whole records of other modules with it
+     * (MadeFromRecords): those are listed and restored on their own too.
+     *
+     * @var list<string>
+     */
+    public const TAKES_WHOLE_RECORDS = ['investigations'];
+
+    /**
+     * The modules whose deleted records the view lists. type (the plugin's getEntityType(); a
+     * meta-app has none: its records' table) =>
      * [plugin class, what one record is called, title columns (the first non-empty; "a+b" joined),
      * the permission the module's DELETE route checks].
      *
@@ -82,6 +94,7 @@ final class RecentlyDeleted
         'folders' => ['NewSolari\\Folders\\FoldersPlugin', 'Folder', ['name'], 'folders.delete'],
         'hypotheses' => ['NewSolari\\Hypotheses\\HypothesesPlugin', 'Hypothesis', ['name'], 'hypotheses.delete'],
         'inventory_objects' => ['NewSolari\\InventoryObjects\\InventoryObjectsPlugin', 'Inventory object', ['name'], 'inventory_objects.delete'],
+        'investigations' => ['NewSolari\\Investigations\\InvestigationsPlugin', 'Investigation', ['title'], 'investigations.delete'],
         'invoices' => ['NewSolari\\Invoices\\InvoicesPlugin', 'Invoice', ['invoice_number', 'vendor_name'], 'invoices.delete'],
         'login_banners' => ['NewSolari\\LoginBanners\\LoginBannersPlugin', 'Login banner', ['title'], 'login_banners.delete'],
         'motives' => ['NewSolari\\Motives\\MotivesPlugin', 'Motive', ['name'], 'motives.delete'],
@@ -98,8 +111,8 @@ final class RecentlyDeleted
     ];
 
     /**
-     * The MiniAppBase modules whose records the view does not list, and why: each has delete rules
-     * of its own that a generic restore does not fit.
+     * The modules whose records the view does not list, and why: each has delete rules
+     * of its own that a generic restore does not fit, or a restore nobody has worked out yet.
      *
      * @var array<string, string>
      */
@@ -107,6 +120,10 @@ final class RecentlyDeleted
         'NewSolari\\BlockNotes\\BlockNotePlugin' => 'blocknotes are never deleted (the owner\'s answer 6, 2026-12-01): a note is removed by an '
             .'appended removal block and its delete refuses (BlockNotePlugin::deleteDataItem(), 405), so there is no deleted '
             .'record to restore; a removal is undone in the note\'s own chain, not here',
+        'NewSolari\\Bottles\\MessageInABottlePlugin' => 'a bottle travels between users, and its delete has rules of its own there '
+            .'(BottleActionController, BottleAdminOpsController): no restore has been worked out for it',
+        'NewSolari\\EventPlanning\\EventPlanningPlugin' => 'a plan\'s delete also deletes its future generated events, each in a deletion of its own '
+            .'(EventInstanceGeneratorService): restoring the plan alone would leave it without them; no restore has been worked out for it',
         'NewSolari\\PrivateMessages\\PrivateMessagesPlugin' => 'a message is deleted per participant (PrivateMessagesController::destroy(): '
             .'archived, then the sender\'s view or a recipient\'s copy removed; deletion_policy): its row is soft-deleted only '
             .'when no copy is left, and restoring the row would put the message back in every view its holders removed it from',
@@ -129,10 +146,13 @@ final class RecentlyDeleted
                 continue; // a module this app does not load
             }
             $plugin = app()->make($class);
-            if (! $plugin instanceof MiniAppBase) {
+            if ($plugin instanceof MiniAppBase) {
+                $model = $plugin->getDataModel();
+            } elseif ($plugin instanceof MetaAppBase) {
+                $model = $plugin->getContainerModel();
+            } else {
                 continue;
             }
-            $model = $plugin->getDataModel();
             $id = $plugin->getId();
             $types[$key] = new DeletedType(
                 $key,
@@ -142,7 +162,7 @@ final class RecentlyDeleted
                 (new $model)->getTable(),
                 $title,
                 $permission,
-                str_ends_with($id, '-mini-app') ? substr($id, 0, -strlen('-mini-app')) : $id,
+                str_replace(['-mini-app', '-meta-app'], '', $id),
             );
         }
 
@@ -191,19 +211,23 @@ final class RecentlyDeleted
      */
     public static function opensTo(DeletedType $type, IdentityUserContract $user, string $partition): bool
     {
-        if (app()->bound(ModuleRegistry::class) && ! app(ModuleRegistry::class)->isEnabled($type->module)) {
+        return self::appOpensTo($type->module, $type->plugin->getId(), $user, $partition)
+            && $type->plugin->checkUserPermission($user, $type->permission);
+    }
+
+    /**
+     * opensTo() without the permission: the module (module.enabled) and its app (partition.app) are
+     * open to $user in $partition. By their ids: MadeFromRecords asks it of modules this app may not load.
+     */
+    public static function appOpensTo(string $module, string $pluginId, IdentityUserContract $user, string $partition): bool
+    {
+        if (app()->bound(ModuleRegistry::class) && ! app(ModuleRegistry::class)->isEnabled($module)) {
             return false;
         }
         $apps = app(PartitionAppServiceContract::class);
-        $pluginId = $type->plugin->getId();
-        if (! $apps->isEnabled($partition, $pluginId)) {
-            return false;
-        }
-        if ($apps->isAdminOnly($partition, $pluginId) && ! self::administers($user, $partition)) {
-            return false;
-        }
 
-        return $type->plugin->checkUserPermission($user, $type->permission);
+        return $apps->isEnabled($partition, $pluginId)
+            && (! $apps->isAdminOnly($partition, $pluginId) || self::administers($user, $partition));
     }
 
     /**
@@ -254,13 +278,15 @@ final class RecentlyDeleted
             }
         }
 
-        // deleted on its own: no other record's deletion took it (it comes back with that one)
+        // deleted on its own: no other record's deletion took it (it comes back with that one), but
+        // for one that takes whole records
         if ($ledger !== null) {
             $query->whereNotExists(function (QueryBuilder $taken) use ($ledger, $table): void {
                 $taken->selectRaw('1')->from($ledger)
                     ->whereColumn("{$ledger}.member_id", "{$table}.record_id")
                     ->where("{$ledger}.member_table", $table)
-                    ->whereNotNull("{$ledger}.taken_by_table");
+                    ->whereNotNull("{$ledger}.taken_by_table")
+                    ->whereNotIn("{$ledger}.taken_by_table", self::TAKES_WHOLE_RECORDS);
             });
         }
 

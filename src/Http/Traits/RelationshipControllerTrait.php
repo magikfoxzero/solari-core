@@ -444,8 +444,8 @@ trait RelationshipControllerTrait
             return response()->json([
                 'value' => true,
                 'result' => [
-                    'relationships_by_type' => $grouped,
-                    'total_types' => $grouped->count(),
+                    /** @var array<string, list<EntityRelationship>> by relationship type; an empty list when there are none */ 'relationships_by_type' => $grouped,
+                    /** @var int<0, max> */ 'total_types' => $grouped->count(),
                     'total_relationships' => $relationships->count(),
                 ],
                 'code' => 200,

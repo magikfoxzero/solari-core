@@ -15,6 +15,8 @@ class CoreServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
+        Http\QuantumSafeTls::register($this->app);
+
         // ('relationships' - its categories, read by the relationship type registry alone - went
         // with the registry on 2026-12-06, C-99..C-102)
         $configs = ['security', 'modules', 'ratelimits', 'idempotency'];
@@ -164,6 +166,9 @@ class CoreServiceProvider extends ServiceProvider
         );
 
         $this->validateIdentityBindings();
+
+        // Connections out: quantum-resistant TLS or none, in every app
+        Http\QuantumSafeTls::boot($this->app);
 
         // Every app's HTTP exceptions on API requests render in the app's response shape
         // ({value: false, result, code}): see Http\ApiExceptionRenderer. No app's

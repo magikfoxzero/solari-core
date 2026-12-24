@@ -4,9 +4,13 @@ namespace NewSolari\Core\Plugin;
 
 use NewSolari\Core\Contracts\ConstrainsRecordAccess;
 use NewSolari\Core\Contracts\IdentityUserContract;
+use NewSolari\Core\Database\WriteLock;
+use NewSolari\Core\Deletion\MadeFromRecords;
 use NewSolari\Core\Entity\BaseEntity;
+use NewSolari\Core\Entity\DeletionLedger;
 use NewSolari\Core\Entity\Models\EntityRelationship;
 use NewSolari\Core\Entity\Models\EntityTypeRegistry;
+use NewSolari\Core\Entity\RecordGoneException;
 use NewSolari\Core\Security\RecordAccess;
 use NewSolari\Core\Support\ArrayShape;
 use NewSolari\Core\Support\DataOrigin;
@@ -42,6 +46,9 @@ abstract class MetaAppBase extends PluginBase
      * the largest team, MCDefectMetaTeamDelete is the hook asked for delete too).
      */
     public const TEAM_ACTIONS = ['read', 'update'];
+
+    /** Runs of a container's delete before a deadlock with another request is an error. */
+    private const DELETE_ATTEMPTS = 3;
 
     /**
      * Mini-app dependencies for this meta-app
@@ -769,31 +776,56 @@ abstract class MetaAppBase extends PluginBase
     }
 
     /**
-     * Delete a container item.
-     * Also cascade deletes all mini-app records that were created from this container.
+     * Delete a container item, in one transaction: all of it, or nothing.
      *
+     * The mini-app records made from it are kept; with $deleteMadeFrom those of the app's
+     * deletableMadeFromTypes() that $user could delete on their own are deleted with it, in its
+     * deletion (its restore brings them back). MadeFromRecords holds the rule.
+     *
+     * The container's row is locked first and the access check asked of the locked row. A deadlock
+     * (a record's own delete writes its shares before its row, this one locks the row first) undoes
+     * all of it, and it runs again.
+     *
+     * @return array{deleted: int, kept: int} the records made from it, of those $user may see
+     *
+     * @throws \NewSolari\Core\Entity\RecordGoneException deleted since the caller read it: nothing done
      * @throws \Exception
      */
-    public function deleteContainerItem(BaseEntity $entity, IdentityUserContract $user): bool
+    public function deleteContainerItem(BaseEntity $entity, IdentityUserContract $user, bool $deleteMadeFrom = false): array
     {
         try {
-            if (! $this->checkDataAccess($entity, $user, 'delete')) {
-                throw new AccessDeniedHttpException('Permission denied: cannot delete this container');
-            }
+            $madeFrom = WriteLock::transaction($entity, function () use ($entity, $user, $deleteMadeFrom): array {
+                // read again in each run: a run that was rolled back leaves its marks on its models
+                $current = $entity->lockIfLive() ?? throw new RecordGoneException('Item not found');
+                if (! $this->checkDataAccess($current, $user, 'delete')) {
+                    throw new AccessDeniedHttpException('Permission denied: cannot delete this container');
+                }
 
-            // Cascade delete all mini-app records created from this container
-            $deletedCount = $this->deleteSourceLinkedRecords($entity->record_id, $user);
+                $madeFrom = null;
+                // one deletion: what is deleted along is taken by the container's (DeletionLedger)
+                $done = DeletionLedger::deleting($current, function () use ($current, $user, $deleteMadeFrom, &$madeFrom): bool {
+                    $madeFrom = MadeFromRecords::settle($current, $this, $user, $deleteMadeFrom ? $this->deletableMadeFromTypes() : []);
 
-            $entity->deleteWithValidation($user->getRecordId());
+                    return $current->deleteWithValidation($user->getRecordId()) === true;
+                });
+                if (! $done || $madeFrom === null) {
+                    throw new \RuntimeException('The container refused its delete'); // a 'deleting' listener's no
+                }
+
+                return $madeFrom;
+            }, self::DELETE_ATTEMPTS);
 
             Log::info('Meta-app container deleted', [
                 'plugin' => $this->getId(),
                 'entity_id' => $entity->record_id,
                 'user_id' => $user->getRecordId(),
-                'cascade_deleted_count' => $deletedCount,
+                'made_from_deleted' => $madeFrom['deleted'],
+                'made_from_kept' => $madeFrom['kept'],
             ]);
 
-            return true;
+            return $madeFrom;
+        } catch (RecordGoneException $e) {
+            throw $e; // another request's delete came first: the race's normal outcome, no error
         } catch (\Exception $e) {
             Log::error('Failed to delete meta-app container', [
                 'plugin' => $this->getId(),
@@ -806,138 +838,15 @@ abstract class MetaAppBase extends PluginBase
     }
 
     /**
-     * Delete all mini-app records that were created from this meta-app container.
-     * Uses source_plugin and source_record_id to identify linked records.
+     * The types of mini-app records (RecentlyDeleted::TYPES keys) that can be deleted together with a
+     * container they were made from, when its deleter asks for it: only types whose package every
+     * deployment form of this app installs (webos, and the module's service). Any other is kept.
      *
-     * @param  string  $containerRecordId  The record ID of the container being deleted
-     * @param  IdentityUserContract  $user  The user performing the delete
-     * @return int Number of records deleted
+     * @return list<string>
      */
-    protected function deleteSourceLinkedRecords(string $containerRecordId, IdentityUserContract $user): int
+    protected function deletableMadeFromTypes(): array
     {
-        $sourcePlugin = $this->getId();
-        $deletedCount = 0;
-
-        Log::info('Starting cascade delete for source-linked records', [
-            'source_plugin' => $sourcePlugin,
-            'source_record_id' => $containerRecordId,
-            'user_id' => $user->getRecordId(),
-        ]);
-
-        // List of all mini-app models that support source tracking (use HasSourcePlugin; not
-        // Invoice, whose table has no source columns: on MySQL its query here failed, and was
-        // logged, on every container delete; not BlockNote, whose blocks are never deleted:
-        // removeSourceLinkedBlockNotes() below)
-        $sourceTrackingModels = [
-            \NewSolari\Notes\Models\Note::class,
-            \NewSolari\Tasks\Models\Task::class,
-            \NewSolari\Events\Models\Event::class,
-            \NewSolari\People\Models\Person::class,
-            \NewSolari\Entities\Models\Entity::class,
-            \NewSolari\Places\Models\Place::class,
-            \NewSolari\Files\Models\File::class,
-            \NewSolari\Tags\Models\Tag::class,
-            \NewSolari\Hypotheses\Models\Hypothesis::class,
-            \NewSolari\Motives\Models\Motive::class,
-            \NewSolari\InventoryObjects\Models\InventoryObject::class,
-            \NewSolari\Budgets\Models\Budget::class,
-            \NewSolari\ReferenceMaterials\Models\ReferenceMaterial::class,
-            \NewSolari\Folders\Models\Folder::class,
-        ];
-
-        foreach ($sourceTrackingModels as $modelClass) {
-            if (! class_exists($modelClass)) {
-                continue;
-            }
-
-            try {
-                // Find all records created from this container
-                $records = $modelClass::where('source_plugin', $sourcePlugin)
-                    ->where('source_record_id', $containerRecordId)
-                    ->get();
-
-                foreach ($records as $record) {
-                    $record->deleteWithValidation($user->getRecordId());
-                    $deletedCount++;
-                }
-
-                if ($records->count() > 0) {
-                    Log::info('Cascade deleted source-linked records', [
-                        'model' => $modelClass,
-                        'source_plugin' => $sourcePlugin,
-                        'source_record_id' => $containerRecordId,
-                        'count' => $records->count(),
-                    ]);
-                }
-            } catch (\Exception $e) {
-                Log::warning('Failed to cascade delete from model', [
-                    'model' => $modelClass,
-                    'source_plugin' => $sourcePlugin,
-                    'source_record_id' => $containerRecordId,
-                    'error' => $e->getMessage(),
-                ]);
-                // Continue with other models even if one fails
-            }
-        }
-
-        return $deletedCount + $this->removeSourceLinkedBlockNotes($containerRecordId, $user);
-    }
-
-    /**
-     * The blocknotes made from a deleted container are removed, the way the API removes a note:
-     * BlockNotePlugin::removeBlockNote() appends a removal block naming the note's current
-     * version, readers hide the note from then on, and the chain stays valid (the removal is a
-     * block of it). A block is never deleted (owner's answer 6, 2026-12-01): BlockNote::canDelete()
-     * refuses, so the delete this cascade made for every other model failed for blocknotes, was
-     * logged ("Failed to cascade delete from model") on every container deletion, and left the
-     * container's notes on show.
-     *
-     * Each with the deleter's record access (removeBlockNote() asks checkDataAccess(.., 'delete'),
-     * as the removal route does; no module permission is asked, as for no model here): a note they
-     * may not remove (another user's, unless they administer its partition) stays, and is logged.
-     * Every version keeps its source link, so the current one is removed; a removed note has none
-     * (its last version is no longer current); a genesis block is refused (403) and logged. Only
-     * where the blocknotes package is installed (the meta-apps' module services do not load it).
-     */
-    protected function removeSourceLinkedBlockNotes(string $containerRecordId, IdentityUserContract $user): int
-    {
-        if (! class_exists(\NewSolari\BlockNotes\BlockNotePlugin::class)) {
-            return 0;
-        }
-
-        $plugin = new \NewSolari\BlockNotes\BlockNotePlugin;
-        $removed = 0;
-        $notes = \NewSolari\BlockNotes\Models\BlockNote::query()
-            ->where('source_plugin', $this->getId())
-            ->where('source_record_id', $containerRecordId)
-            ->where('kind', \NewSolari\BlockNotes\Models\BlockNote::KIND_NOTE)
-            ->where('is_current', true)
-            ->get();
-
-        foreach ($notes as $note) {
-            try {
-                $plugin->removeBlockNote($note, $user);
-                $removed++;
-            } catch (\Exception $e) {
-                Log::warning('Failed to remove a source-linked blocknote', [
-                    'source_plugin' => $this->getId(),
-                    'source_record_id' => $containerRecordId,
-                    'block_id' => $note->record_id,
-                    'user_id' => $user->getRecordId(),
-                    'error' => $e->getMessage(),
-                ]);
-            }
-        }
-
-        if ($removed > 0) {
-            Log::info('Cascade removed source-linked blocknotes', [
-                'source_plugin' => $this->getId(),
-                'source_record_id' => $containerRecordId,
-                'count' => $removed,
-            ]);
-        }
-
-        return $removed;
+        return [];
     }
 
     /**

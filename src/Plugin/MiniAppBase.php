@@ -278,7 +278,15 @@ abstract class MiniAppBase extends PluginBase
         $rulesPartition = $operation === 'update'
             ? $existingEntity?->partitionIdOrNull()
             : ($dataWithDefaults['partition_id'] ?? null);
-        $rules = $this->scopeExistsRulesToPartition($rules, is_string($rulesPartition) ? $rulesPartition : null);
+        $rulesPartition = is_string($rulesPartition) ? $rulesPartition : null;
+        $rules = $this->scopeExistsRulesToPartition($rules, $rulesPartition);
+
+        // a record said to be made from an investigation: one the user may read (any user could name
+        // someone else's private one, which is an id like any other here; the owner, 2026-12-23)
+        $sourceRule = \NewSolari\Core\Deletion\MadeFromRecords::sourceRule($dataWithDefaults, $user, $rulesPartition, $existingEntity);
+        if ($sourceRule !== null) {
+            $rules['source_record_id'] = ['nullable', 'string', 'max:36', $sourceRule];
+        }
 
         $validator = Validator::make($dataWithDefaults, $rules);
 

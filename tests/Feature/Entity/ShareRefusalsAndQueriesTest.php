@@ -155,7 +155,8 @@ class ShareRefusalsAndQueriesTest extends TestCase
         $this->assertSame($this->sorted([$read, $write, $elsewhere, $underAlias]), $this->ids(RecordShare::withPermission('read')));
     }
 
-    public function test_a_deletion_whose_shares_cannot_be_read_is_logged_and_goes_on(): void
+    /** Not logged and passed over: a deadlock there has rolled back the transaction the rest would run in. */
+    public function test_a_deletion_whose_shares_cannot_be_read_fails_and_stores_nothing(): void
     {
         $note = $this->note();
         $share = $note->shareWith($this->user(self::R1), $this->user(self::OWNER));
@@ -166,15 +167,15 @@ class ShareRefusalsAndQueriesTest extends TestCase
             }
         });
 
-        $note->delete();
+        try {
+            $note->delete();
+            $this->fail('the deletion went on');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('record_shares cannot be read', $e->getMessage());
+        }
 
-        $this->assertTrue((bool) DB::table('notes')->where('record_id', $note->record_id)->value('deleted'), 'the record is deleted');
-        $this->assertSame([0, null], $this->revocation($share->record_id), 'its share is left as it was');
-        $this->assertLoggedOnce('warning', 'Failed to soft delete shares during model deletion', [
-            'model_type' => Note::class,
-            'model_id' => $note->record_id,
-            'error' => 'record_shares cannot be read',
-        ]);
+        $this->assertFalse((bool) DB::table('notes')->where('record_id', $note->record_id)->value('deleted'), 'the record stays');
+        $this->assertSame([0, null], $this->revocation($share->record_id), 'and its share');
     }
 
     private function user(string $id): ContractUser
